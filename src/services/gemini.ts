@@ -1691,9 +1691,21 @@ export const askTutor = async (
   topic: string,
   domain: string,
   query: string,
-  conversationContext: string
+  conversationContext: string,
+  lesson: { technical: string; analogy: string }
 ) => {
-  const prompt = `Tutor this user on "${topic}" via analogy "${domain}". Context: ${conversationContext}. Question: "${query}". Keep it short. IMPORTANT: Use plain text only - no mathematical symbols, Greek letters, or LaTeX. Write "cup" not ∪, "in" not ∈, "and" not ∧, "sum" not Σ.`;
+  const prompt = `Tutor this user on "${topic}" via analogy "${domain}".
+
+THE LESSON ON THEIR SCREEN:
+Technical explanation: ${lesson.technical.slice(0, 4000)}
+${domain} analogy: ${lesson.analogy.slice(0, 4000)}
+
+CONVERSATION SO FAR:
+${conversationContext || '(none)'}
+
+QUESTION: "${query}"
+
+Build on this lesson and reuse its people, events and mappings instead of inventing a different analogy. If the lesson got something wrong, say so. Keep it short. IMPORTANT: Use plain text only - no mathematical symbols, Greek letters, or LaTeX. Write "cup" not ∪, "in" not ∈, "and" not ∧, "sum" not Σ.`;
 
   try {
     const response = await callApi(prompt, {});

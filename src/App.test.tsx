@@ -10,7 +10,8 @@ jest.mock('./services', () => ({
   enrichDomainOnSelection: jest.fn(),
   generateAnalogyCore: jest.fn(),
   generateAnalogyEnrichment: jest.fn(),
-  generateSemanticColorMap: jest.fn()
+  generateSemanticColorMap: jest.fn(),
+  askTutor: jest.fn()
 }));
 
 const mocked = services as jest.Mocked<typeof services>;
@@ -109,4 +110,35 @@ test('browser shortcuts do not trigger app shortcuts', async () => {
   expect(legend()).not.toBeInTheDocument();
   fireEvent.keyDown(document.body, { key: '?' });
   expect(legend()).toBeInTheDocument();
+});
+
+test('a new search keeps the selected difficulty level', async () => {
+  await search('Alpha');
+  fireEvent.click(screen.getAllByText('ELI5')[0]);
+  await flush();
+  await search('Beta');
+
+  const levels = mocked.generateAnalogyCore.mock.calls.map(([topic, , level]) => [topic, level]);
+  expect(levels).toEqual([['Alpha', 50], ['Alpha', 5], ['Beta', 5]]);
+});
+
+test('going from ELI5 back to standard keeps the maths in the new explanation', async () => {
+  mocked.generateAnalogyCore.mockImplementation(async topic => ({
+    ...core(topic),
+    technical_explanation: 'Take the limit x → 0 here.'
+  }) as any);
+  const showsArrow = () => document.body.textContent!.includes('\\to'); // the app writes → as \to
+
+  await search('Alpha');
+  fireEvent.keyDown(document.body, { key: 't' });
+  await flush();
+  expect(showsArrow()).toBe(true);
+
+  fireEvent.click(screen.getAllByText('ELI5')[0]);
+  await flush();
+  expect(showsArrow()).toBe(false);
+
+  fireEvent.click(screen.getAllByText('ELI50')[0]);
+  await flush();
+  expect(showsArrow()).toBe(true);
 });

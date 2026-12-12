@@ -11,7 +11,7 @@ export const OPENROUTER_MODELS = [
   'google/gemini-2.5-flash-lite',
   'google/gemini-3.1-flash-lite',
   'google/gemma-4-31b-it:free',
-  'openai/gpt-oss-20b:free',
+  'google/gemma-4-26b-a4b-it:free',
 ];
 
 // Fallback model chain for circuit breaker pattern
@@ -20,7 +20,7 @@ export const OPENROUTER_FALLBACK_MODELS = [
   'google/gemini-2.5-flash-lite',
   'google/gemini-3.1-flash-lite',
   'google/gemma-4-31b-it:free',
-  'openai/gpt-oss-20b:free',
+  'google/gemma-4-26b-a4b-it:free',
 ];
 
 // Rate limit configuration

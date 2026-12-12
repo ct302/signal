@@ -863,7 +863,9 @@ export default function App() {
 
   // Load CORE content from API response (fast path — segments, explanations, attention)
   // This displays immediately so the user sees content in 2-5 seconds
-  const loadCoreContent = (data: any, topicName: string) => {
+  // complexity is the level the content was written for. It's passed in because the
+  // mainComplexity state here can still hold the level from before the request.
+  const loadCoreContent = (data: any, topicName: string, complexity: number) => {
     const technicalExplanation = findContext(data, ["technical_explanation", "technicalExplanation", "original", "technical"]);
     const analogyExplanation = findContext(data, ["analogy_explanation", "analogyExplanation", "analogy"]);
     const segmentsArray = findContext(data, ["segments"]);
@@ -871,7 +873,7 @@ export default function App() {
     if (segmentsArray && Array.isArray(segmentsArray)) {
       setSegments(segmentsArray.map((s: any) => ({
         // Tech text: ELI5 strips ALL math symbols; normal mode fixes common prose-context issues
-        tech: mainComplexity === 5
+        tech: complexity === 5
           ? stripMathSymbols(cleanText(fixUnicode(s.tech || s.technical || "")))
           : cleanText(fixUnicode(s.tech || s.technical || ""))
               // Fix ∈ when used as prose "in" — unconditional (bare Unicode ∈ should never appear in prose)
@@ -903,7 +905,7 @@ export default function App() {
       setTechnicalExplanation(
         cleanProseArtifacts(
           unescapeControlSequences(
-            mainComplexity === 5
+            complexity === 5
               ? stripMathSymbols(cleaned)
               : cleaned
                   .replace(/\s*∈\s*/g, ' in ')
@@ -1139,10 +1141,10 @@ export default function App() {
     }
   };
 
-  // Load ALL content at once (used for history replay and complexity changes)
+  // Load ALL content at once (used for history replay, which resets to the standard level)
   // Combines core + enrichment in a single pass for backward compatibility
   const loadContent = (data: any, topicName: string) => {
-    loadCoreContent(data, topicName);
+    loadCoreContent(data, topicName, 50);
     loadEnrichmentContent(data, topicName);
   };
 
@@ -1255,7 +1257,7 @@ export default function App() {
     }
   };
 
-  const fetchAnalogy = async (confirmedTopic: string, complexity: number = 50) => {
+  const fetchAnalogy = async (confirmedTopic: string, complexity: number = mainComplexity) => {
     const searchId = ++searchIdRef.current;
     const isCurrent = () => searchIdRef.current === searchId;
 
@@ -1287,7 +1289,7 @@ export default function App() {
       if (!isCurrent()) return;
       if (coreResult) {
         // Display core content IMMEDIATELY — user sees content in 2-5 seconds
-        loadCoreContent(coreResult, confirmedTopic);
+        loadCoreContent(coreResult, confirmedTopic, complexity);
         setApiError(null);
         setIsLoading(false); // Content is visible now
 
@@ -1369,7 +1371,7 @@ export default function App() {
       const coreResult = await generateAnalogyCore(lastSubmittedTopic, analogyDomain, level, cachedDomainEnrichment || undefined);
       if (!isCurrent()) return;
       if (coreResult) {
-        loadCoreContent(coreResult, lastSubmittedTopic);
+        loadCoreContent(coreResult, lastSubmittedTopic, level);
         setIsRegenerating(false); // Content visible now
         loadEnrichmentInBackground(searchId, coreResult, lastSubmittedTopic, level);
       } else {
@@ -2380,7 +2382,10 @@ export default function App() {
     ).join('\n');
 
     try {
-      const result = await askTutor(lastSubmittedTopic, analogyDomain, query, conversationContext);
+      const result = await askTutor(lastSubmittedTopic, analogyDomain, query, conversationContext, {
+        technical: technicalExplanation,
+        analogy: analogyExplanation
+      });
       if (result && latestTopicRef.current === lastSubmittedTopic) {
         setTutorResponse({ question: query, answer: result, mode: "Tutor" });
         setFollowUpQuery("");
@@ -2608,7 +2613,7 @@ export default function App() {
   };
 
   // Comprehensive state reset - clears everything except history and domain selection
-  const resetAllState = (options: { keepDomain?: boolean; keepTopic?: boolean } = {}) => {
+  const resetAllState = (options: { keepDomain?: boolean; keepTopic?: boolean; keepComplexity?: boolean } = {}) => {
     searchIdRef.current++; // Abandon anything still loading
 
     // Content State
@@ -2690,7 +2695,7 @@ export default function App() {
     setMorphLockedForSelection(false);
 
     // Complexity State
-    setMainComplexity(50);
+    if (!options.keepComplexity) setMainComplexity(50);
     setIsRegenerating(false);
 
     // View modes - reset to defaults
@@ -3494,7 +3499,7 @@ export default function App() {
             // Clear disambiguation cache — user has made their choice
             disambiguationCacheRef.current = null;
             // Clear current state before proceeding
-            resetAllState({ keepDomain: true, keepTopic: true });
+            resetAllState({ keepDomain: true, keepTopic: true, keepComplexity: true });
 
             if (disambiguation.type === 'topic') {
               setTopic(opt);

@@ -27,14 +27,14 @@ const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
 const FREE_TIER_DEFAULT_MODEL = 'google/gemini-2.5-flash-lite';
 
 // Fallback chain: fast paid models first, free models as last resort.
-// Verified against the OpenRouter model list on 2026-07-30. OpenRouter retires
+// Verified against the OpenRouter model list on 2026-12-12. OpenRouter retires
 // model ids without notice — if the free tier starts failing with "no response
 // received", re-check these against https://openrouter.ai/api/v1/models first.
 const FREE_TIER_MODELS = [
   'google/gemini-2.5-flash-lite',  // Primary: $0.10/$0.40 per 1M — cheapest paid
   'google/gemini-3.1-flash-lite',  // Fallback 1: $0.25/$1.50 per 1M
   'google/gemma-4-31b-it:free',    // Fallback 2: free
-  'openai/gpt-oss-20b:free',       // Fallback 3: free
+  'google/gemma-4-26b-a4b-it:free', // Fallback 3: free
 ];
 
 // Statuses that should trigger trying the next model instead of returning error
