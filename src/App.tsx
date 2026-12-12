@@ -297,6 +297,15 @@ export default function App() {
   const [topic, setTopic] = useState("");
   const [lastSubmittedTopic, setLastSubmittedTopic] = useState("");
 
+  // Identifies the content currently being loaded or shown. Anything that starts
+  // new content or clears the screen bumps it; async work remembers the id it
+  // started with and drops its result if the id has moved on.
+  const searchIdRef = useRef(0);
+  // Latest topic, for slow follow-ups (tutor, quiz, study guide) to check that
+  // the user is still on the topic they asked about.
+  const latestTopicRef = useRef("");
+  latestTopicRef.current = lastSubmittedTopic;
+
   // Voice input: auto-populate search when speech recognition completes
   useEffect(() => {
     if (transcript) {
@@ -988,6 +997,7 @@ export default function App() {
     setSynthesisCitation('');
     setCondensedData(null);
     setSymbolGuide([]);
+    setSemanticColorMap(null); // its ids refer to the previous concept map
 
     setLastSubmittedTopic(topicName);
     setHasStarted(true);
@@ -1155,6 +1165,11 @@ export default function App() {
     // Immediate loading feedback - user sees spinner instantly
     setIsLoading(true);
 
+    // If the user opens history or changes domain while the checks below run,
+    // this submission is abandoned.
+    const startedFrom = searchIdRef.current;
+    const isAbandoned = () => searchIdRef.current !== startedFrom;
+
     try {
       // Check if this topic was already confirmed unambiguous — skip the API call entirely
       const cachedConfirmed = confirmedTopicCacheRef.current.get(trimmedTopic);
@@ -1164,6 +1179,7 @@ export default function App() {
         confirmedTopic = cachedConfirmed;
       } else {
         const result = await checkAmbiguity(topic, 'topic');
+        if (isAbandoned()) return;
         if (result.isAmbiguous || (result.options && result.options.length > 0)) {
           const disambigData: DisambiguationData = { type: 'topic', options: result.options || [], original: topic };
           disambiguationCacheRef.current = { topic: trimmedTopic, data: disambigData };
@@ -1185,6 +1201,7 @@ export default function App() {
 
       // Check if topic is too close to the domain
       const proximityResult = await checkDomainProximity(confirmedTopic, analogyDomain);
+      if (isAbandoned()) return;
       if (proximityResult.isTooClose) {
         setProximityWarning({ topic: confirmedTopic, result: proximityResult });
         setIsLoading(false); // Stop loading on proximity warning
@@ -1195,11 +1212,66 @@ export default function App() {
       await fetchAnalogy(confirmedTopic);
     } catch (error) {
       console.error('Submit error:', error);
-      setIsLoading(false);
+      if (!isAbandoned()) setIsLoading(false);
+    }
+  };
+
+  // Background phase of a search: load the secondary views, save to history, then
+  // fetch the colour map. If the user has moved on by the time results arrive,
+  // the finished lesson is still saved but nothing on screen is touched.
+  const loadEnrichmentInBackground = async (searchId: number, coreResult: any, topicName: string, complexity: number) => {
+    const isCurrent = () => searchIdRef.current === searchId;
+    const techText = findContext(coreResult, ["technical_explanation", "technicalExplanation", "original", "technical"]) || '';
+    const analText = findContext(coreResult, ["analogy_explanation", "analogyExplanation", "analogy"]) || '';
+
+    setIsEnrichmentLoading(true);
+    try {
+      let enrichmentResult: any = null;
+      try {
+        enrichmentResult = await generateAnalogyEnrichment(topicName, analogyDomain, complexity, {
+          technical_explanation: techText,
+          analogy_explanation: analText
+        });
+      } catch (err) {
+        console.warn('Enrichment failed (core content still visible):', err);
+      }
+
+      // Save core + enrichment, or core alone if enrichment failed
+      saveToHistory(enrichmentResult ? { ...coreResult, ...enrichmentResult } : coreResult, topicName, analogyDomain);
+      if (!enrichmentResult || !isCurrent()) return;
+
+      loadEnrichmentContent(enrichmentResult, topicName);
+
+      // Colour map needs the concept_map from enrichment
+      if (techText || analText) {
+        const cMap = findContext(enrichmentResult, ["concept_map", "conceptMap"]);
+        const colorMap = await generateSemanticColorMap(techText, analText, Array.isArray(cMap) ? cMap : []);
+        if (colorMap && isCurrent()) setSemanticColorMap(colorMap);
+      }
+    } catch (err) {
+      console.warn('Background enrichment failed:', err);
+    } finally {
+      if (isCurrent()) setIsEnrichmentLoading(false);
     }
   };
 
   const fetchAnalogy = async (confirmedTopic: string, complexity: number = 50) => {
+    const searchId = ++searchIdRef.current;
+    const isCurrent = () => searchIdRef.current === searchId;
+
+    // Close and clear everything built from the previous content
+    setIsEnrichmentLoading(false);
+    setIsRegenerating(false);
+    setIsMasteryMode(false);
+    setMasterySessionCache(null);
+    setIsStudyGuideMode(false);
+    setStudyGuideCache(null);
+    if (confirmedTopic !== lastSubmittedTopic) {
+      setTutorHistory([]);
+      setSelectedHistoryBranch(null);
+      setFollowUpQuery("");
+    }
+
     setIsLoading(true);
     setApiError(null); // Clear any previous error
     setLastSubmittedTopic(confirmedTopic); // Set before API call so retry works on failure
@@ -1212,53 +1284,23 @@ export default function App() {
       // PHASE 1: Fast core call — returns only what user needs to see immediately
       // (technical_explanation, analogy_explanation, segments, attention_map)
       const coreResult = await generateAnalogyCore(confirmedTopic, analogyDomain, complexity, cachedDomainEnrichment || undefined);
+      if (!isCurrent()) return;
       if (coreResult) {
         // Display core content IMMEDIATELY — user sees content in 2-5 seconds
         loadCoreContent(coreResult, confirmedTopic);
         setApiError(null);
         setIsLoading(false); // Content is visible now
-        setIsEnrichmentLoading(true); // Signal that enrichment is loading in background
-
-        // Extract texts for enrichment + colormap
-        const techText = findContext(coreResult, ["technical_explanation", "technicalExplanation", "original", "technical"]);
-        const analText = findContext(coreResult, ["analogy_explanation", "analogyExplanation", "analogy"]);
 
         // PHASE 2: Background enrichment — fire-and-forget, merges into state when ready
         // (concept_map, importance_map, context, synthesis, condensed, symbol_guide)
-        generateAnalogyEnrichment(confirmedTopic, analogyDomain, complexity, {
-          technical_explanation: techText || '',
-          analogy_explanation: analText || ''
-        })
-          .then(enrichmentResult => {
-            if (enrichmentResult) {
-              loadEnrichmentContent(enrichmentResult, confirmedTopic);
-              // Save full combined data to history (core + enrichment merged)
-              saveToHistory({ ...coreResult, ...enrichmentResult }, confirmedTopic, analogyDomain);
-              // Chain semantic color map after enrichment (needs concept_map)
-              const cMap = findContext(enrichmentResult, ["concept_map", "conceptMap"]);
-              if (techText || analText) {
-                setSemanticColorMap(null);
-                return generateSemanticColorMap(techText || '', analText || '', Array.isArray(cMap) ? cMap : []);
-              }
-            } else {
-              // Enrichment returned null — save core-only to history
-              saveToHistory(coreResult, confirmedTopic, analogyDomain);
-            }
-            return null;
-          })
-          .then(colorMap => { if (colorMap) setSemanticColorMap(colorMap); })
-          .catch(err => {
-            console.warn('Enrichment failed (core content still visible):', err);
-            // Save core-only data to history on enrichment failure
-            saveToHistory(coreResult, confirmedTopic, analogyDomain);
-          })
-          .finally(() => { setIsEnrichmentLoading(false); });
+        loadEnrichmentInBackground(searchId, coreResult, confirmedTopic, complexity);
       } else {
         setApiError("No response received. Please check your model settings and try again.");
         setIsLoading(false);
       }
     } catch (e: unknown) {
       console.error("API call failed", e);
+      if (!isCurrent()) return;
 
       // Handle FreeTierExhaustedError - show modal instead of error
       if (e instanceof FreeTierExhaustedError) {
@@ -1315,43 +1357,21 @@ export default function App() {
     if (isRegenerating || isLoading || !lastSubmittedTopic) return;
     if (level === mainComplexity) return;
 
+    const searchId = ++searchIdRef.current;
+    const isCurrent = () => searchIdRef.current === searchId;
     const previousLevel = mainComplexity;
+    setIsEnrichmentLoading(false);
     setMainComplexity(level);
     setIsRegenerating(true);
 
     try {
       // Fast core call — show content immediately, then enrich in background
       const coreResult = await generateAnalogyCore(lastSubmittedTopic, analogyDomain, level, cachedDomainEnrichment || undefined);
+      if (!isCurrent()) return;
       if (coreResult) {
         loadCoreContent(coreResult, lastSubmittedTopic);
         setIsRegenerating(false); // Content visible now
-        setIsEnrichmentLoading(true);
-
-        const techText = findContext(coreResult, ["technical_explanation", "technicalExplanation", "original", "technical"]);
-        const analText = findContext(coreResult, ["analogy_explanation", "analogyExplanation", "analogy"]);
-
-        // Background enrichment
-        generateAnalogyEnrichment(lastSubmittedTopic, analogyDomain, level, {
-          technical_explanation: techText || '',
-          analogy_explanation: analText || ''
-        })
-          .then(enrichmentResult => {
-            if (enrichmentResult) {
-              loadEnrichmentContent(enrichmentResult, lastSubmittedTopic);
-              saveToHistory({ ...coreResult, ...enrichmentResult }, lastSubmittedTopic, analogyDomain);
-              const cMap = findContext(enrichmentResult, ["concept_map", "conceptMap"]);
-              if (techText || analText) {
-                setSemanticColorMap(null);
-                return generateSemanticColorMap(techText || '', analText || '', Array.isArray(cMap) ? cMap : []);
-              }
-            } else {
-              saveToHistory(coreResult, lastSubmittedTopic, analogyDomain);
-            }
-            return null;
-          })
-          .then(colorMap => { if (colorMap) setSemanticColorMap(colorMap); })
-          .catch(() => { saveToHistory(coreResult, lastSubmittedTopic, analogyDomain); })
-          .finally(() => { setIsEnrichmentLoading(false); });
+        loadEnrichmentInBackground(searchId, coreResult, lastSubmittedTopic, level);
       } else {
         // Parsing failed (safeJsonParse returned null) — show error and revert complexity
         const freeTierNote = isOnFreeTier() ? " This didn't count against your free tier." : "";
@@ -1360,6 +1380,7 @@ export default function App() {
       }
     } catch (e) {
       console.error("Regeneration failed", e);
+      if (!isCurrent()) return;
 
       // Handle FreeTierExhaustedError — show modal (same pattern as fetchAnalogy)
       if (e instanceof FreeTierExhaustedError) {
@@ -1379,7 +1400,7 @@ export default function App() {
       // Revert complexity since regeneration didn't succeed
       setMainComplexity(previousLevel);
     } finally {
-      setIsRegenerating(false);
+      if (isCurrent()) setIsRegenerating(false);
     }
   };
 
@@ -2040,6 +2061,8 @@ export default function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Don't trigger shortcuts when typing in input fields
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      // Leave browser shortcuts (Ctrl+C, Ctrl+F, Cmd+D...) alone
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       switch (e.key.toLowerCase()) {
         case 'escape':
@@ -2297,7 +2320,7 @@ export default function App() {
         quiz = await generateQuiz(lastSubmittedTopic, analogyDomain, context, difficulty);
       }
 
-      if (quiz) {
+      if (quiz && latestTopicRef.current === lastSubmittedTopic) {
         setQuizData(quiz);
         setShowQuizModal(true);
         // Store concept info for potential retry
@@ -2358,7 +2381,7 @@ export default function App() {
 
     try {
       const result = await askTutor(lastSubmittedTopic, analogyDomain, query, conversationContext);
-      if (result) {
+      if (result && latestTopicRef.current === lastSubmittedTopic) {
         setTutorResponse({ question: query, answer: result, mode: "Tutor" });
         setFollowUpQuery("");
 
@@ -2473,6 +2496,9 @@ export default function App() {
 
   // Return to home - clears history view mode and resets for new search
   const returnToHome = () => {
+    searchIdRef.current++; // Abandon anything still loading
+    setIsLoading(false);
+    setIsEnrichmentLoading(false);
     setIsViewingFromHistory(false);
     setHasStarted(false);
     setTopic("");
@@ -2583,6 +2609,8 @@ export default function App() {
 
   // Comprehensive state reset - clears everything except history and domain selection
   const resetAllState = (options: { keepDomain?: boolean; keepTopic?: boolean } = {}) => {
+    searchIdRef.current++; // Abandon anything still loading
+
     // Content State
     setSegments([]);
     setConceptMap([]);
@@ -4853,7 +4881,10 @@ export default function App() {
                       isDarkMode={isDarkMode}
                       onClose={() => setIsStudyGuideMode(false)}
                       cachedOutline={studyGuideCache}
-                      onOutlineGenerated={(outline) => setStudyGuideCache(outline)}
+                      onOutlineGenerated={(outline) => {
+                        // May finish after the user has moved to another topic
+                        if (latestTopicRef.current === lastSubmittedTopic) setStudyGuideCache(outline);
+                      }}
                       renderAttentiveText={renderAttentiveText}
                     />
                   </div>

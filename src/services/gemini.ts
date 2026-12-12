@@ -1,5 +1,5 @@
 import { DEFAULT_OLLAMA_ENDPOINT, STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory } from '../utils';
 import { stripMathSymbols } from '../utils/text';
 import { AmbiguityResult, QuizData, QuizDifficulty, ProviderConfig, OllamaModel, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
 
@@ -135,7 +135,10 @@ const updateFreeTierFromResponse = (response: Response): void => {
     freeTierState = {
       remaining: parseInt(remaining, 10),
       limit: limit ? parseInt(limit, 10) : 10, // keep in sync with FREE_TIER_DAILY_LIMIT in api/chat.js
-      isExhausted: parseInt(remaining, 10) <= 0
+      // This response succeeded, so nothing has been refused yet. Reaching 0 here
+      // just means the current search was the last one; its follow-up calls still
+      // work. Only an actual FREE_TIER_EXHAUSTED rejection marks us exhausted.
+      isExhausted: false
     };
     // Notify listeners
     freeTierListeners.forEach(listener => listener(freeTierState));
@@ -1706,35 +1709,15 @@ export const askTutor = async (
  * Returns suggestions for alternative domains if too close
  */
 export const checkDomainProximity = async (topic: string, domain: string): Promise<ProximityResult> => {
-  const topicLower = topic.toLowerCase().trim();
-  const domainLower = domain.toLowerCase().trim();
-
-  // Quick check: exact match or direct substring
-  if (topicLower === domainLower ||
-      topicLower.includes(domainLower) ||
-      domainLower.includes(topicLower)) {
+  // Quick check: one names the other outright
+  if (isSameSubject(topic, domain)) {
     return getProximityResult(domain, `"${topic}" is essentially the same as your analogy domain "${domain}".`);
   }
 
-  // Find which category the domain belongs to
-  let domainCategory: string | null = null;
-  for (const [category, data] of Object.entries(DOMAIN_CATEGORIES)) {
-    if (data.keywords.some(kw => domainLower.includes(kw) || kw.includes(domainLower))) {
-      domainCategory = category;
-      break;
-    }
-  }
-
   // Check if topic falls in the same category as the domain
-  if (domainCategory) {
-    const categoryData = DOMAIN_CATEGORIES[domainCategory];
-    const topicMatchesCategory = categoryData.keywords.some(kw =>
-      topicLower.includes(kw) || kw.includes(topicLower)
-    );
-
-    if (topicMatchesCategory) {
-      return getProximityResult(domain, `"${topic}" is in the same category as "${domain}" - try learning something outside of ${domainCategory}!`);
-    }
+  const domainCategory = findDomainCategory(domain);
+  if (domainCategory && topicMatchesCategory(topic, domainCategory)) {
+    return getProximityResult(domain, `"${topic}" is in the same category as "${domain}" - try learning something outside of ${domainCategory}!`);
   }
 
   // For free-tier users, skip the LLM check entirely — client-side heuristics are good enough
@@ -1785,20 +1768,18 @@ Return ONLY this JSON (no markdown):
 const getProximityResult = (domain: string, reason: string): ProximityResult => {
   const domainLower = domain.toLowerCase();
 
-  // Find the category for this domain
-  for (const [, data] of Object.entries(DOMAIN_CATEGORIES)) {
-    if (data.keywords.some(kw => domainLower.includes(kw) || kw.includes(domainLower))) {
-      // Filter out the current domain from suggestions
-      const suggestions = data.related.filter(d =>
-        d.name.toLowerCase() !== domainLower
-      ).slice(0, 4);
+  const category = findDomainCategory(domain);
+  if (category) {
+    // Filter out the current domain from suggestions
+    const suggestions = DOMAIN_CATEGORIES[category].related.filter(d =>
+      d.name.toLowerCase() !== domainLower
+    ).slice(0, 4);
 
-      return {
-        isTooClose: true,
-        reason,
-        suggestedDomains: suggestions
-      };
-    }
+    return {
+      isTooClose: true,
+      reason,
+      suggestedDomains: suggestions
+    };
   }
 
   // Default suggestions if no category matched

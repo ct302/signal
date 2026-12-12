@@ -14,6 +14,15 @@ const FREE_TIER_DAILY_LIMIT = 10;         // searches per IP per day
 const MAX_CALLS_PER_SEARCH = 6;           // generous upper bound on fan-out
 const FREE_TIER_CALL_CEILING = FREE_TIER_DAILY_LIMIT * MAX_CALLS_PER_SEARCH;
 
+// Per-request caps. The body comes from the browser, so without these anyone
+// could send arbitrarily large (and expensive) requests on our key.
+const MAX_MESSAGES = 20;
+const MAX_PROMPT_CHARS = 60000;           // the app's largest prompts are ~20k
+const MAX_OUTPUT_TOKENS = 8192;           // the app's largest replies are ~4k
+const MAX_WEB_RESULTS = 8;                // what Mastery Mode asks for
+const MAX_SEARCH_PROMPT_CHARS = 4000;
+const ALLOWED_ROLES = new Set(['system', 'user', 'assistant']);
+
 // Primary model: fast paid model — cheap, quick response vs 60-180s on free tier
 const FREE_TIER_DEFAULT_MODEL = 'google/gemini-2.5-flash-lite';
 
@@ -222,6 +231,53 @@ function checkBurstLimit(ip) {
 }
 
 // ============================================
+// REQUEST SANITIZING
+// ============================================
+
+// Rebuild messages from known fields only. Returns { messages } or { error }.
+function sanitizeMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { error: 'Missing required field: messages' };
+  }
+  if (messages.length > MAX_MESSAGES) {
+    return { error: 'Too many messages in one request.' };
+  }
+
+  let totalChars = 0;
+  const clean = [];
+  for (const message of messages) {
+    if (!message || !ALLOWED_ROLES.has(message.role) || typeof message.content !== 'string') {
+      return { error: 'Invalid message format.' };
+    }
+    totalChars += message.content.length;
+    clean.push({ role: message.role, content: message.content });
+  }
+  if (totalChars > MAX_PROMPT_CHARS) {
+    return { error: 'Request is too long. Please shorten your text and try again.' };
+  }
+  return { messages: clean };
+}
+
+// Web search is billed per result, so only the one plugin the app uses gets
+// through, with a bounded result count.
+function sanitizePlugins(plugins) {
+  if (!Array.isArray(plugins)) return undefined;
+  const web = plugins.find((plugin) => plugin && plugin.id === 'web');
+  if (!web) return undefined;
+
+  const requested = Math.floor(Number(web.max_results)) || 3;
+  const clean = { id: 'web', max_results: Math.min(MAX_WEB_RESULTS, Math.max(1, requested)) };
+  if (typeof web.search_prompt === 'string') {
+    clean.search_prompt = web.search_prompt.slice(0, MAX_SEARCH_PROMPT_CHARS);
+  }
+  return [clean];
+}
+
+function sanitizeResponseFormat(format) {
+  return format && format.type === 'json_object' ? { type: 'json_object' } : undefined;
+}
+
+// ============================================
 // OPENROUTER REQUEST HELPER
 // ============================================
 
@@ -232,7 +288,7 @@ function checkBurstLimit(ip) {
 const NO_JSON_MODE_MODELS = new Set([]);
 
 async function tryOpenRouterRequest(model, messages, response_format, plugins, apiKey, skipJsonMode) {
-  const body = { model, messages };
+  const body = { model, messages, max_tokens: MAX_OUTPUT_TOKENS };
   // Only add response_format if the model supports it and we haven't been told to skip
   if (response_format && !skipJsonMode && !NO_JSON_MODE_MODELS.has(model)) {
     body.response_format = response_format;
@@ -298,16 +354,17 @@ module.exports = async function handler(req, res) {
 
   try {
     var model = req.body && req.body.model;
-    var messages = req.body && req.body.messages;
-    var response_format = req.body && req.body.response_format;
-    var plugins = req.body && req.body.plugins;
+    var response_format = sanitizeResponseFormat(req.body && req.body.response_format);
+    var plugins = sanitizePlugins(req.body && req.body.plugins);
 
-    if (!messages) {
-      return res.status(400).json({ error: 'Missing required field: messages' });
+    var sanitized = sanitizeMessages(req.body && req.body.messages);
+    if (sanitized.error) {
+      return res.status(400).json({ error: sanitized.error });
     }
+    var messages = sanitized.messages;
 
     // Default to our primary model if none specified or if a free model is requested
-    if (!model || !model.trim()) {
+    if (typeof model !== 'string' || !model.trim()) {
       model = FREE_TIER_DEFAULT_MODEL;
     }
 
@@ -328,11 +385,18 @@ module.exports = async function handler(req, res) {
     var currentUsage = await getCounter(clientIP, 'usage');
     var currentCalls = await getCounter(clientIP, 'calls');
 
-    if (currentUsage >= FREE_TIER_DAILY_LIMIT || currentCalls >= FREE_TIER_CALL_CEILING) {
+    // The search limit only blocks NEW searches. The last allowed search has
+    // already used it up by the time its own follow-up calls (enrichment, colour
+    // map, definitions, quiz) arrive, and those must still go through.
+    var searchesUsedUp = isPrimary && currentUsage >= FREE_TIER_DAILY_LIMIT;
+
+    if (searchesUsedUp || currentCalls >= FREE_TIER_CALL_CEILING) {
       res.setHeader('X-Free-Remaining', '0');
       res.setHeader('X-Free-Limit', String(FREE_TIER_DAILY_LIMIT));
       return res.status(403).json({
-        error: 'You\'ve used your ' + FREE_TIER_DAILY_LIMIT + ' free searches for today. Add your own API key for unlimited access!',
+        error: searchesUsedUp
+          ? 'You\'ve used your ' + FREE_TIER_DAILY_LIMIT + ' free searches for today. Add your own API key for unlimited access!'
+          : 'You\'ve reached today\'s free usage limit. Add your own API key for unlimited access!',
         code: 'FREE_TIER_EXHAUSTED',
         remaining: 0,
         limit: FREE_TIER_DAILY_LIMIT
