@@ -1,9 +1,112 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import App from './App';
+import * as services from './services';
 
-test('renders learn react link', () => {
+jest.mock('./services', () => ({
+  ...jest.requireActual('./services'),
+  checkAmbiguity: jest.fn(),
+  checkDomainProximity: jest.fn(),
+  enrichDomainOnSelection: jest.fn(),
+  generateAnalogyCore: jest.fn(),
+  generateAnalogyEnrichment: jest.fn(),
+  generateSemanticColorMap: jest.fn()
+}));
+
+const mocked = services as jest.Mocked<typeof services>;
+
+const core = (topic: string) => ({
+  technical_explanation: `${topic} technical text.`,
+  analogy_explanation: `${topic} analogy text.`,
+  segments: [{ tech: `${topic} tech`, analogy: `${topic} analogy`, narrative: 'story', intuitions: ['one'] }],
+  attention_map: { tech: [], analogy: [] }
+});
+
+const enrichment = (topic: string) => ({
+  concept_map: [{ id: 0, tech_term: `${topic} term`, analogy_term: 'playbook' }],
+  context: { header: `${topic} header`, emoji: '*', why: `${topic} why`, real_world: 'use' }
+});
+
+// Lets each test decide when a topic's background call finishes
+let finishEnrichment: Record<string, () => void>;
+
+const flush = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+const search = async (topic: string) => {
+  const input = screen.getByPlaceholderText('What do you want to learn about?');
+  fireEvent.change(input, { target: { value: topic } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await flush();
+};
+
+beforeEach(async () => {
+  localStorage.clear();
+  Element.prototype.scrollIntoView = jest.fn();
+  finishEnrichment = {};
+  mocked.checkAmbiguity.mockImplementation(async text => ({ isValid: true, isAmbiguous: false, options: [], corrected: text, emoji: '*' }) as any);
+  mocked.checkDomainProximity.mockResolvedValue({ isTooClose: false });
+  mocked.enrichDomainOnSelection.mockResolvedValue({ wasEnriched: false } as any);
+  mocked.generateAnalogyCore.mockImplementation(async topic => core(topic) as any);
+  mocked.generateAnalogyEnrichment.mockImplementation(topic => new Promise(resolve => {
+    finishEnrichment[topic] = () => resolve(enrichment(topic) as any);
+  }));
+  mocked.generateSemanticColorMap.mockResolvedValue(null);
+
   render(<App />);
-  const linkElement = screen.getByText(/learn react/i);
-  expect(linkElement).toBeInTheDocument();
+  const domainInput = screen.getByPlaceholderText(/e\.g\., NFL/);
+  fireEvent.change(domainInput, { target: { value: 'Sailing' } });
+  fireEvent.keyDown(domainInput, { key: 'Enter' });
+  await flush();
+});
+
+test('background results for an old search never land on a newer one', async () => {
+  await search('Alpha');
+  await search('Beta');
+
+  finishEnrichment.Beta();
+  await flush();
+  expect(screen.getByText(/Beta why/)).toBeInTheDocument();
+
+  finishEnrichment.Alpha();
+  await flush();
+  expect(screen.getByText(/Beta why/)).toBeInTheDocument();
+  expect(screen.queryByText(/Alpha why/)).not.toBeInTheDocument();
+});
+
+test('overlapping searches are both kept in history', async () => {
+  await search('Alpha');
+  await search('Beta');
+  finishEnrichment.Alpha();
+  await flush();
+  finishEnrichment.Beta();
+  await flush();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+
+  const saved = JSON.parse(localStorage.getItem('signalHistory') || '[]');
+  expect(saved.map((item: any) => item.topic)).toEqual(['Beta', 'Alpha']);
+});
+
+test('a new topic closes the study guide built for the previous one', async () => {
+  await search('Alpha');
+  fireEvent.keyDown(document.body, { key: 'y' });
+  expect(screen.getAllByText(/study guide/i).length).toBeGreaterThan(0);
+  const before = screen.queryByText(/Alpha technical/);
+  expect(before).not.toBeInTheDocument();
+
+  await search('Beta');
+  finishEnrichment.Beta();
+  await flush();
+  expect(screen.getByText(/Beta why/)).toBeInTheDocument(); // hidden while the guide is open
+});
+
+test('browser shortcuts do not trigger app shortcuts', async () => {
+  const legend = () => screen.queryByText(/keyboard shortcuts/i);
+  expect(legend()).not.toBeInTheDocument();
+  // Checked one at a time: the shortcut is a toggle, so two presses cancel out
+  fireEvent.keyDown(document.body, { key: '?', ctrlKey: true });
+  expect(legend()).not.toBeInTheDocument();
+  fireEvent.keyDown(document.body, { key: '?', metaKey: true });
+  expect(legend()).not.toBeInTheDocument();
+  fireEvent.keyDown(document.body, { key: '?' });
+  expect(legend()).toBeInTheDocument();
 });
