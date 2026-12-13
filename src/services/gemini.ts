@@ -1,5 +1,5 @@
 import { DEFAULT_OLLAMA_ENDPOINT, STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream } from '../utils';
 import { stripMathSymbols } from '../utils/text';
 import { AmbiguityResult, QuizData, QuizDifficulty, ProviderConfig, OllamaModel, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
 
@@ -273,6 +273,8 @@ interface ApiCallOptions {
   searchPrompt?: string; // Custom prompt for how to integrate web search results
   maxResults?: number; // Number of web search results (default 3, max 10 for Mastery Mode)
   isEnrichment?: boolean; // Enrichment calls don't count against free tier daily limit
+  onText?: (textSoFar: string) => void; // Stream the reply, reporting the text as it grows (cloud providers only)
+  signal?: AbortSignal; // Cancels the request
   isPrimary?: boolean; // Marks the call that starts a user-initiated search — only these count toward the free tier limit
 }
 
@@ -293,7 +295,8 @@ const buildRequestBody = (prompt: string, config: ProviderConfig, options: ApiCa
   const body: Record<string, any> = {
     model: config.model,
     messages: [{ role: 'user', content: prompt }],
-    ...(jsonMode && { response_format: { type: 'json_object' } })
+    ...(jsonMode && { response_format: { type: 'json_object' } }),
+    ...(options.onText && { stream: true })
   };
 
   // Add web search plugin when enabled (OpenRouter's built-in web search)
@@ -380,7 +383,8 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
       {
         method: 'POST',
         headers,
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: options.signal
       },
       {
         // Use defaults from RATE_LIMIT_CONFIG
@@ -398,8 +402,11 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
       updateFreeTierFromResponse(response);
     }
 
-    const data = await response.json();
-    const result = extractResponseText(data, config);
+    // Providers that ignore `stream` still answer with plain JSON
+    const isStream = options.onText && response.headers.get('Content-Type')?.includes('text/event-stream');
+    const result = isStream
+      ? await readChatStream(response, options.onText!)
+      : extractResponseText(await response.json(), config);
 
     // Check for empty response (some models return empty on overload)
     if (!result || result.trim() === '') {
@@ -1038,7 +1045,8 @@ export const generateAnalogyCore = async (
   topic: string,
   domain: string,
   complexity: number = 50,
-  cachedDomainEnrichment?: CachedDomainEnrichment
+  cachedDomainEnrichment?: CachedDomainEnrichment,
+  streaming: { onText?: (textSoFar: string) => void; signal?: AbortSignal } = {}
 ) => {
   const shortDomain = getShortDomain(domain);
   const complexityInstructions = getComplexityPrompt(complexity, shortDomain);
@@ -1102,6 +1110,7 @@ RULES:
     jsonMode: true,
     webSearch: needsWebSearch,
     searchPrompt: searchPromptText,
+    ...streaming,
     isPrimary: true // This call *is* the search — the one thing that counts against the free tier
   });
   return safeJsonParse(text);

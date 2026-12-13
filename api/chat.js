@@ -287,7 +287,7 @@ function sanitizeResponseFormat(format) {
 // handler below retries the same model once with json mode switched off.
 const NO_JSON_MODE_MODELS = new Set([]);
 
-async function tryOpenRouterRequest(model, messages, response_format, plugins, apiKey, skipJsonMode) {
+function buildOpenRouterRequest(model, messages, response_format, plugins, apiKey, skipJsonMode) {
   const body = { model, messages, max_tokens: MAX_OUTPUT_TOKENS };
   // Only add response_format if the model supports it and we haven't been told to skip
   if (response_format && !skipJsonMode && !NO_JSON_MODE_MODELS.has(model)) {
@@ -295,20 +295,32 @@ async function tryOpenRouterRequest(model, messages, response_format, plugins, a
   }
   if (plugins) body.plugins = plugins;
 
-  // 45s timeout — caps worst-case wait for slow fallback models
+  return {
+    body,
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + apiKey,
+      'HTTP-Referer': 'https://signal-app.com',
+      'X-Title': 'Signal Analogy Engine'
+    }
+  };
+}
+
+const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const UPSTREAM_TIMEOUT_MS = 45000;
+
+async function tryOpenRouterRequest(...args) {
+  const { body, headers } = buildOpenRouterRequest(...args);
+
+  // Caps worst-case wait for slow fallback models
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 45000);
+  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 
   let response;
   try {
-    response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    response = await fetch(OPENROUTER_URL, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + apiKey,
-        'HTTP-Referer': 'https://signal-app.com',
-        'X-Title': 'Signal Analogy Engine'
-      },
+      headers,
       body: JSON.stringify(body),
       signal: controller.signal
     });
@@ -323,6 +335,97 @@ async function tryOpenRouterRequest(model, messages, response_format, plugins, a
     data = { error: { message: 'Invalid response from AI provider' } };
   }
   return { ok: response.ok, status: response.status, data: data };
+}
+
+// Look through complete SSE lines for the first real text or an error.
+function inspectStreamStart(text) {
+  const lines = text.split('\n');
+  lines.pop(); // may be incomplete
+  for (const line of lines) {
+    if (!line.startsWith('data:')) continue; // blank line or ": keepalive" comment
+    try {
+      const event = JSON.parse(line.slice(5));
+      if (event.error) return { error: event.error };
+      if (event.choices && event.choices[0] && event.choices[0].delta && event.choices[0].delta.content) {
+        return { hasContent: true };
+      }
+    } catch (e) {
+      // [DONE] or an unparseable line
+    }
+  }
+  return {};
+}
+
+// Open a streaming request and wait for the first real text before reporting
+// success. OpenRouter commits to a 200 before the model has produced anything,
+// and can then fail, so the status alone can't be trusted. Until this returns ok,
+// nothing has been sent to the client and the next model can still be tried.
+async function tryOpenRouterStream(controller, ...args) {
+  const { body, headers } = buildOpenRouterRequest(...args);
+  let timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(OPENROUTER_URL, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...body, stream: true }),
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      return { ok: false, status: response.status, data };
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const buffered = [];
+    let text = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return { ok: false, status: 502, data: { error: { message: 'Empty response from AI provider' } } };
+      }
+      buffered.push(value);
+      text += decoder.decode(value, { stream: true });
+
+      const start = inspectStreamStart(text);
+      if (start.error) {
+        controller.abort();
+        // Always a retryable status: the request itself was already accepted
+        return { ok: false, status: 502, data: { error: start.error } };
+      }
+      if (start.hasContent) return { ok: true, reader, buffered };
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// Forward an opened stream to the client, giving up if the provider goes quiet.
+async function pipeStream(stream, controller, res) {
+  let timeout;
+  const restartTimeout = () => {
+    clearTimeout(timeout);
+    timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  };
+
+  try {
+    for (const chunk of stream.buffered) res.write(chunk);
+    while (true) {
+      restartTimeout();
+      const { done, value } = await stream.reader.read();
+      if (done) break;
+      res.write(value);
+    }
+  } catch (error) {
+    console.warn('Stream interrupted:', error.message);
+    // Headers are long gone, so report the failure the way OpenRouter does
+    res.write('\n\ndata: ' + JSON.stringify({ error: { code: 502, message: 'The response was interrupted' } }) + '\n\n');
+  } finally {
+    clearTimeout(timeout);
+    res.end();
+  }
 }
 
 // ============================================
@@ -416,10 +519,25 @@ module.exports = async function handler(req, res) {
 
     var skipJsonMode = false; // Track if we should stop sending response_format
 
+    var wantsStream = Boolean(req.body && req.body.stream === true);
+    var clientGone = false;
+    var streamController = null;
+    if (wantsStream) {
+      // Stop paying for text nobody will read
+      res.on('close', function () {
+        clientGone = true;
+        if (streamController) streamController.abort();
+      });
+    }
+
     for (var j = 0; j < modelsToTry.length; j++) {
       var attemptModel = modelsToTry[j];
       try {
-        var result = await tryOpenRouterRequest(attemptModel, messages, response_format, plugins, apiKey, skipJsonMode);
+        if (clientGone) return;
+        if (wantsStream) streamController = new AbortController();
+        var result = wantsStream
+          ? await tryOpenRouterStream(streamController, attemptModel, messages, response_format, plugins, apiKey, skipJsonMode)
+          : await tryOpenRouterRequest(attemptModel, messages, response_format, plugins, apiKey, skipJsonMode);
 
         if (result.ok) {
           // Every successful call counts toward the ceiling — no header can
@@ -435,6 +553,12 @@ module.exports = async function handler(req, res) {
           var remaining = Math.max(0, FREE_TIER_DAILY_LIMIT - newUsage);
           res.setHeader('X-Free-Remaining', String(remaining));
           res.setHeader('X-Free-Limit', String(FREE_TIER_DAILY_LIMIT));
+          if (wantsStream) {
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.status(200);
+            return await pipeStream(result, streamController, res);
+          }
           return res.status(200).json(result.data);
         }
 

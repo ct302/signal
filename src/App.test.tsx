@@ -142,3 +142,36 @@ test('going from ELI5 back to standard keeps the maths in the new explanation', 
   await flush();
   expect(showsArrow()).toBe(true);
 });
+
+test('shows the lesson as it streams in, then the finished version', async () => {
+  let emit: (text: string) => void = () => {};
+  let finish: () => void = () => {};
+  mocked.generateAnalogyCore.mockImplementation((topic, _domain, _level, _enrichment, streaming) => new Promise(resolve => {
+    emit = streaming!.onText!;
+    finish = () => resolve(core(topic) as any);
+  }));
+
+  await search('Alpha');
+  act(() => emit('{"technical_explanation": "A live sentence'));
+  expect(screen.getByText(/A live sentence/)).toBeInTheDocument();
+
+  finish();
+  await flush();
+  expect(screen.queryByText(/A live sentence/)).not.toBeInTheDocument();
+  expect(document.body.textContent).toContain('Alpha technical');
+});
+
+test('leaving a search cancels its stream', async () => {
+  const streams: any[] = [];
+  mocked.generateAnalogyCore.mockImplementation((_topic, _domain, _level, _enrichment, streaming) => {
+    streams.push(streaming);
+    return new Promise(() => {});
+  });
+
+  await search('Alpha');
+  fireEvent.click(screen.getByTitle('Sailing')); // change domain mid-search
+  act(() => streams[0].onText('{"technical_explanation": "Too late'));
+
+  expect(streams[0].signal.aborted).toBe(true);
+  expect(screen.queryByText(/Too late/)).not.toBeInTheDocument();
+});

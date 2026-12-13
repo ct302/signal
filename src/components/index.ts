@@ -14,4 +14,5 @@ export * from './ProximityWarningModal';
 export * from './MasteryMode';
 export * from './StudyGuide';
 export * from './SkeletonLoader';
+export * from './StreamingPreview';
 export * from './FontPicker';

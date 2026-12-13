@@ -93,3 +93,90 @@ test('every provider request caps its output', async () => {
   await call();
   expect(sent[0].max_tokens).toBe(8192);
 });
+
+describe('streaming', () => {
+  const delta = (content: string) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+  const DONE = 'data: [DONE]\n\n';
+
+  // Each entry is one provider attempt: the chunks it sends
+  const provide = (...attempts: string[][]) => {
+    (global as any).fetch = async (_url: string, options: any) => {
+      sent.push({ ...JSON.parse(options.body), signal: options.signal });
+      const queue = attempts.shift()!.map(text => new Uint8Array(Buffer.from(text)));
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (options.signal.aborted) throw new Error('aborted');
+              return queue.length ? { done: false, value: queue.shift() } : { done: true };
+            }
+          })
+        }
+      };
+    };
+  };
+
+  const callStream = async (onWrite: (res: any) => void = () => {}) => {
+    clock += 61_000;
+    const res: any = {
+      headers: {} as Record<string, string>,
+      written: '',
+      listeners: {} as Record<string, () => void>,
+      on(event: string, listener: () => void) { this.listeners[event] = listener; },
+      setHeader(key: string, value: string) { this.headers[key] = value; },
+      status(code: number) { this.statusCode = code; return this; },
+      json(data: any) { this.body = data; return this; },
+      write(chunk: any) { this.written += Buffer.from(chunk).toString(); onWrite(this); },
+      end() { this.ended = true; }
+    };
+    await handler({
+      method: 'POST',
+      headers: { 'x-real-ip': '1.2.3.4', ...PRIMARY },
+      body: { stream: true, messages: [{ role: 'user', content: 'hi' }] }
+    }, res);
+    return res;
+  };
+
+  test('forwards the whole stream and counts one search', async () => {
+    provide([': keepalive\n\n', delta('Hel'), delta('lo'), DONE]);
+    const res = await callStream();
+
+    expect(sent[0].stream).toBe(true);
+    expect(res.headers['Content-Type']).toContain('text/event-stream');
+    expect(res.headers['X-Free-Remaining']).toBe('9');
+    expect(res.written).toBe(': keepalive\n\n' + delta('Hel') + delta('lo') + DONE);
+    expect(res.ended).toBe(true);
+  });
+
+  test('a model that fails or says nothing after a 200 falls back to the next one', async () => {
+    provide(
+      ['data: {"error":{"code":502,"message":"down"}}\n\n'],
+      [DONE],
+      [delta('Hi'), DONE]
+    );
+    const res = await callStream();
+
+    expect(new Set(sent.map(request => request.model)).size).toBe(3);
+    expect(res.written).toBe(delta('Hi') + DONE);
+    expect(res.headers['X-Free-Remaining']).toBe('9');
+  });
+
+  test('a search is not counted when every model fails', async () => {
+    provide([DONE], [DONE], [DONE], [DONE]);
+    expect((await callStream()).statusCode).toBe(502);
+
+    provide([delta('Hi'), DONE]);
+    expect((await callStream()).headers['X-Free-Remaining']).toBe('9');
+  });
+
+  test('stops generating when the client disconnects', async () => {
+    provide([delta('a'), delta('b'), delta('c'), DONE]);
+    const res = await callStream(r => r.listeners.close());
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0].signal.aborted).toBe(true);
+    expect(res.written).not.toContain(delta('c'));
+  });
+});

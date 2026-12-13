@@ -86,7 +86,7 @@ import {
 } from './constants';
 
 // Utils
-import { cleanText, cleanProseArtifacts, fixUnicode, wrapBareLatex, sanitizeLatex, convertUnicodeToLatex, findContext, stripMathSymbols, ApiError, unescapeControlSequences, stemWord, ensureFormulaDelimiters, fuzzyScore } from './utils';
+import { cleanText, cleanProseArtifacts, fixUnicode, wrapBareLatex, sanitizeLatex, convertUnicodeToLatex, findContext, stripMathSymbols, ApiError, unescapeControlSequences, readPartialField, stemWord, ensureFormulaDelimiters, fuzzyScore } from './utils';
 
 // Hooks
 import { useMobile, useKatex, useDrag, useHistory, useSpeechRecognition, useBottomSheetDrag } from './hooks';
@@ -128,9 +128,31 @@ import {
   MasterySessionCache,
   StudyGuide,
   SkeletonLoader,
+  StreamingPreview,
   FontPicker,
   Settings
 } from './components';
+
+// Clean up the two main explanations. Shared by the live preview and the finished
+// lesson so the text doesn't change when one replaces the other.
+const cleanTechnicalExplanation = (text: string, complexity: number): string => {
+  const cleaned = cleanText(fixUnicode(text));
+  return cleanProseArtifacts(
+    unescapeControlSequences(
+      complexity === 5
+        ? stripMathSymbols(cleaned)
+        : cleaned
+            .replace(/\s*∈\s*/g, ' in ')
+            .replace(/[△▲▵⊿]\s*[\/∕]?\s*/g, 'triangle ')
+    )
+  );
+};
+
+const cleanAnalogyExplanation = (text: string): string =>
+  cleanProseArtifacts(unescapeControlSequences(stripMathSymbols(cleanText(fixUnicode(text)))));
+
+// How often the live preview redraws while text is streaming in
+const PREVIEW_INTERVAL_MS = 80;
 
 // Greek and Math Symbol Lookup Table - Technical meanings for hybrid definitions
 const SYMBOL_DEFINITIONS: Record<string, { symbol: string; technical: string; domainHint: string }> = {
@@ -356,6 +378,7 @@ export default function App() {
 
   // UI State
   const [isLoading, setIsLoading] = useState(false);
+  const [streamPreview, setStreamPreview] = useState<{ technical: string; analogy: string } | null>(null); // Lesson text so far, while loading
   const [apiError, setApiError] = useState<string | null>(null); // User-visible API error
   const [isExtendedLoading, setIsExtendedLoading] = useState(false); // Shows after 5s of loading
   const [hasStarted, setHasStarted] = useState(false);
@@ -901,27 +924,10 @@ export default function App() {
     // Store full explanations (250+ words each) - these are the main content
     // Apply unescapeControlSequences to convert literal \n sequences to actual newlines
     if (technicalExplanation) {
-      const cleaned = cleanText(fixUnicode(technicalExplanation));
-      setTechnicalExplanation(
-        cleanProseArtifacts(
-          unescapeControlSequences(
-            complexity === 5
-              ? stripMathSymbols(cleaned)
-              : cleaned
-                  .replace(/\s*∈\s*/g, ' in ')
-                  .replace(/[△▲▵⊿]\s*[\/∕]?\s*/g, 'triangle ')
-          )
-        )
-      );
+      setTechnicalExplanation(cleanTechnicalExplanation(technicalExplanation, complexity));
     }
     if (analogyExplanation) {
-      setAnalogyExplanation(
-        cleanProseArtifacts(
-          unescapeControlSequences(
-            stripMathSymbols(cleanText(fixUnicode(analogyExplanation)))
-          )
-        )
-      );
+      setAnalogyExplanation(cleanAnalogyExplanation(analogyExplanation));
     }
 
     // Extract attention_map for word-level importance weights
@@ -1165,6 +1171,7 @@ export default function App() {
     }
 
     // Immediate loading feedback - user sees spinner instantly
+    setStreamPreview(null);
     setIsLoading(true);
 
     // If the user opens history or changes domain while the checks below run,
@@ -1274,6 +1281,7 @@ export default function App() {
       setFollowUpQuery("");
     }
 
+    setStreamPreview(null);
     setIsLoading(true);
     setApiError(null); // Clear any previous error
     setLastSubmittedTopic(confirmedTopic); // Set before API call so retry works on failure
@@ -1282,10 +1290,30 @@ export default function App() {
     setContextData(null);
     setCondensedData(null);
 
+    const controller = new AbortController();
+    let lastPreviewAt = 0;
+    const showProgress = (textSoFar: string) => {
+      if (!isCurrent()) {
+        controller.abort(); // The user has moved on, so stop generating
+        return;
+      }
+      if (Date.now() - lastPreviewAt < PREVIEW_INTERVAL_MS) return;
+      const technical = cleanTechnicalExplanation(readPartialField(textSoFar, 'technical_explanation'), complexity);
+      if (!technical) return;
+      lastPreviewAt = Date.now();
+      setStreamPreview({
+        technical,
+        analogy: cleanAnalogyExplanation(readPartialField(textSoFar, 'analogy_explanation'))
+      });
+    };
+
     try {
       // PHASE 1: Fast core call — returns only what user needs to see immediately
       // (technical_explanation, analogy_explanation, segments, attention_map)
-      const coreResult = await generateAnalogyCore(confirmedTopic, analogyDomain, complexity, cachedDomainEnrichment || undefined);
+      const coreResult = await generateAnalogyCore(confirmedTopic, analogyDomain, complexity, cachedDomainEnrichment || undefined, {
+        onText: showProgress,
+        signal: controller.signal
+      });
       if (!isCurrent()) return;
       if (coreResult) {
         // Display core content IMMEDIATELY — user sees content in 2-5 seconds
@@ -3608,7 +3636,18 @@ export default function App() {
         <div className={`max-w-4xl mx-auto px-3 md:px-4 pb-20 md:pb-32 transition-all duration-500 ${isImmersive ? 'max-w-none px-4 md:px-8' : ''}`}>
           {/* Loading State */}
           {isLoading && (
-            <SkeletonLoader isDarkMode={isDarkMode} domain={analogyDomain} />
+            streamPreview ? (
+              <StreamingPreview
+                technical={streamPreview.technical}
+                analogy={streamPreview.analogy}
+                domain={analogyDomain}
+                domainEmoji={domainEmoji}
+                isDarkMode={isDarkMode}
+                renderRichText={renderRichText}
+              />
+            ) : (
+              <SkeletonLoader isDarkMode={isDarkMode} domain={analogyDomain} />
+            )
           )}
 
           {/* API Error State */}
