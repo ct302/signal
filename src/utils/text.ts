@@ -457,7 +457,27 @@ export const unescapeControlSequences = (text: string | null | undefined): strin
  * This is a recovery mechanism for when LLM outputs lose backslashes
  * during JSON parsing or other text processing.
  */
-const fixMissingBackslashes = (text: string): string => {
+const fixMissingBackslashes = (text: string): string =>
+  text
+    .split(/(\$\$[\s\S]*?\$\$|\$[^$]*\$)/) // odd pieces are already-delimited math
+    .map((piece, i) => restoreBackslashes(piece, i % 2 === 1))
+    .join('');
+
+/**
+ * Command names that are also everyday words, abbreviations or contractions
+ * ("not", "three times", "3 pm", "we'll"). In prose these are only treated as
+ * LaTeX when math syntax follows, as in "text{" or "sum_".
+ */
+const ENGLISH_WORD_COMMANDS = new Set([
+  'text', 'root', 'sum', 'prod', 'int', 'bar', 'hat', 'vec', 'tilde', 'overline', 'underline',
+  'acute', 'grave', 'breve', 'check', 'ring', 'dots', 'times', 'div', 'pm', 'mp', 'ast', 'star',
+  'bullet', 'wedge', 'vee', 'cap', 'cup', 'll', 'gg', 'sim', 'ni', 'mid', 'parallel', 'perp',
+  'quad', 'partial', 'top', 'bot', 'dagger', 'prime', 'neg', 'land', 'lor', 'implies', 'beth',
+  'ell', 'wp', 'Re', 'Im', 'angle', 'triangle', 'diamond', 'Box', 'Diamond', 'gets', 'not',
+  'atop', 'choose', 'phantom'
+]);
+
+const restoreBackslashes = (text: string, isMath: boolean): string => {
   // Comprehensive list of LaTeX commands that might appear without backslash
   const commands = [
     // Text formatting
@@ -560,7 +580,8 @@ const fixMissingBackslashes = (text: string): string => {
   for (const cmd of commands) {
     // Match command NOT preceded by backslash, followed by { or end/space/punctuation
     // Be careful not to match inside words like "symbol" when looking for "sum"
-    const regex = new RegExp(`(?<!\\\\)(?<![a-zA-Z])${cmd}(?=\\{|\\s|$|[^a-zA-Z])`, 'g');
+    const followedBy = !isMath && ENGLISH_WORD_COMMANDS.has(cmd) ? '[{_^]' : '\\{|\\s|$|[^a-zA-Z]';
+    const regex = new RegExp(`(?<!\\\\)(?<![a-zA-Z])${cmd}(?=${followedBy})`, 'g');
     result = result.replace(regex, `\\${cmd}`);
   }
   return result;
