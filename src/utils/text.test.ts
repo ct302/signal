@@ -1,4 +1,4 @@
-import { wrapBareLatex } from './text';
+import { sanitizeRawApiResponse, wrapBareLatex } from './text';
 
 test.each([
   'This is not a fixed rule.',
@@ -19,4 +19,9 @@ test.each([
   ['so $\\alpha$ is not zero', 'so $\\alpha$ is not zero']
 ])('still restores lost LaTeX: %s', (input, expected) => {
   expect(wrapBareLatex(input)).toBe(expected);
+});
+
+test('a paragraph break in the story never swallows the next word', () => {
+  const raw = String.raw`{"analogy_explanation": "The year prior.\n\nMarie-Claire baked. \\n\\nBy 1785 it tripled."}`;
+  expect(sanitizeRawApiResponse(raw)).toBe('{"analogy_explanation": "The year prior. Marie-Claire baked. By 1785 it tripled."}');
 });

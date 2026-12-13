@@ -32,7 +32,9 @@ export const sanitizeRawApiResponse = (rawText: string): string => {
 
   // Helper to strip symbols from a JSON string value
   const stripSymbolsFromValue = (value: string): string => {
-    let cleaned = value;
+    // Paragraph breaks first: to the LaTeX rules below, "\\nBy" looks like a command
+    // called "nBy", and the word would vanish with it
+    let cleaned = value.replace(/(?:\\+[nrt](?![a-z]))+/g, ' ');
 
     // ALL arrow variants (comprehensive list)
     cleaned = cleaned.replace(/→/g, ' to ');

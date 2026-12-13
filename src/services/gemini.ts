@@ -1057,6 +1057,11 @@ export const generateAnalogyCore = async (
     ? 'Include mathematical notation in LaTeX ($...$) where appropriate for formulas and equations.'
     : 'Use PLAIN ENGLISH ONLY - NO mathematical symbols, NO Greek letters, NO LaTeX.';
 
+  // Small offline models make people up when they're told to name some
+  const storyPeople = getLocalModel()
+    ? `A VIVID NARRATIVE STORY that takes place entirely in the world of ${shortDomain}, in a typical, believable situation, with narrative arc (setup→climax→resolution). Refer to people by their ${shortDomain} role, not by name, and give no dates or statistics.`
+    : `A PURE NARRATIVE STORY from REAL ${shortDomain} history with 2-3 NAMED people (full names), real dates/scores, narrative arc (setup→climax→resolution).`;
+
   const corePrompt = `${webSearchContext}Create a learning module for "${topic}" using "${shortDomain}" as an analogical lens.
 
 For broad topics, provide a field overview; for specific topics, dive deep.
@@ -1070,7 +1075,7 @@ REQUIRED JSON STRUCTURE:
     : `CONCISE technical explanation (2-3 short paragraphs, 150-250 words MAX). Cover: (1) WHAT - definition with key equation, (2) HOW - core mechanism, (3) WHY it matters. ${latexInstruction} Be DIRECT - no filler.`}",
   "analogy_explanation": "${complexity === 5
     ? `A fun, SHORT story from ${shortDomain} that a kid would love (1-2 paragraphs, 100-150 words MAX). Simple words only. ZERO technical terms.`
-    : `A PURE NARRATIVE STORY from REAL ${shortDomain} history with 2-3 NAMED people (full names), real dates/scores, narrative arc (setup→climax→resolution). ONLY ${shortDomain} vocabulary — ZERO technical terms. (3-4 paragraphs, 250+ words)`}",
+    : `${storyPeople} ONLY ${shortDomain} vocabulary — ZERO technical terms. (3-4 paragraphs, 250+ words)`}",
   "segments": [
     {
       "tech": "${complexity === 5 ? 'Simple sentence using kid-friendly words' : 'A single concept from the technical explanation'}",
@@ -1188,7 +1193,7 @@ Generate ONLY this JSON:
 CONCEPT_MAP RULES:
 - Provide AT LEAST 7 concept mappings. tech_term and analogy_term must be DIFFERENT words.
 - six_word_definition: EXACTLY 6 words, domain-agnostic, what the concept IS
-- narrative_mapping: Use SPECIFIC ${shortDomain} scenarios with real names
+- narrative_mapping: Use SPECIFIC ${shortDomain} scenarios${getLocalModel() ? ', with people described by role' : ' with real names'}
 
 CONTEXT must be specifically about "${topic}". Generate ORIGINAL content.
 ${topicIsSTEM ? '' : `For non-STEM topics: symbol_guide should be an empty array [].`}
