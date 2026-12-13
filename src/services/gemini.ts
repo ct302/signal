@@ -1270,6 +1270,7 @@ RULES:
 - The trap must use a different example from the one in "reality", so reading the explanation is not enough to know the answer.
 - A sceptical expert will look for an exception to EVERY sentence, including each "why". The trap must be FALSE in every ordinary case and everything else must be TRUE in every ordinary case. Say "usually" or "by default" where exceptions exist. Avoid "every", "all", "always", "never", "only" and "strictly".
 - If the trap is possible in some versions of ${topic}, or is a real disagreement between experts, choose a different break.
+- State each claim as a flat fact ("If X happens, Y follows"), the trap included. Never write "you might expect", "you might think" or "it seems".
 - Claims are about ${topic} itself. Do not mention ${shortDomain} or the story in them.
 - The claims must look alike in length, tone and confidence. Avoid giveaway words in the trap such as "consciously", "intelligently", "chooses", "simply" or "magically".
 - Plain English only: no LaTeX, formulas, symbols, asterisks or other formatting. Write "5 dollars", not "$5".`;
@@ -1294,7 +1295,7 @@ For each statement, first look for a counterexample or an exception, then give a
 - "true": correct in every ordinary case
 - "false": incorrect in every ordinary case
 - "depends": correct in some ordinary cases and not in others, or loosely worded enough to argue about
-When the verdict is "depends", also give a "fix": the same statement, reworded as little as possible so that it is true. Keep it in plain English and about the same length.
+When the verdict is "depends", also give a "fix": the same statement, with only the few words changed that make it true. Keep its point, its example, its reading level and its length. No formulas or symbols.
 
 Return ONLY this JSON, with one entry per statement in the same order:
 {"verdicts": [{"reason": "under 20 words", "verdict": "true" | "false" | "depends", "fix": "only for depends"}]}`);
