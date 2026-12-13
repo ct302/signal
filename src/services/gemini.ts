@@ -1441,6 +1441,16 @@ Rules:
  * Check input for ambiguity or typos with enhanced context detection
  */
 export const checkAmbiguity = async (text: string, contextType: string): Promise<AmbiguityResult> => {
+  // A broad subject is too much to explain at once, but makes a perfectly good lens
+  const broadInputRule = contextType === 'domain'
+    ? `4. BROAD DOMAINS ARE FINE: A whole sport, hobby, craft, art form or field works as it is. Never offer sub-areas of it.
+   - "Cooking" → ACCEPT, "Music" → ACCEPT, "Chess" → ACCEPT, "Gardening" → ACCEPT`
+    : `4. BROAD TOPICS: If the input is very broad, offer focused sub-areas.
+   - "Calculus" → ["Differential Calculus (derivatives, rates of change)", "Integral Calculus (areas, accumulation)", "Multivariable Calculus (3D, partial derivatives)"]
+   - "Chemistry" → ["Organic Chemistry", "Inorganic Chemistry", "Physical Chemistry", "Biochemistry"]
+   BUT a single concept that fits in one lesson is NOT broad. Never offer sub-areas or aspects of it:
+   - "Photosynthesis" → ACCEPT, "Recursion" → ACCEPT, "Inflation" → ACCEPT, "Supply and demand" → ACCEPT`;
+
   const prompt = `You are a search intent classifier for an analogy-based learning app. A user typed: "${text}"
 Context: This is a ${contextType} (either a topic they want to LEARN about, or an expert domain they already know).
 
@@ -1483,13 +1493,11 @@ Only if the input is NOT granular/specific, check the following:
    BUT: "NFL 2002 Season" → ACCEPT (the word "Season" makes it specific enough)
    BUT: "NBA 2K24" → ACCEPT (clearly a video game, not ambiguous)
 
-4. BROAD TOPICS: If the input is very broad, offer focused sub-areas.
-   - "Calculus" → ["Differential Calculus (derivatives, rates of change)", "Integral Calculus (areas, accumulation)", "Multivariable Calculus (3D, partial derivatives)"]
-   - "Chemistry" → ["Organic Chemistry", "Inorganic Chemistry", "Physical Chemistry", "Biochemistry"]
+${broadInputRule}
 
 RULES:
 - MOST IMPORTANT: If the user was specific and granular, RESPECT their specificity — set isAmbiguous: false
-- Set isAmbiguous: true ONLY if the input is genuinely vague, ambiguous, misspelled, or too broad
+- Set isAmbiguous: true ONLY if the input is ${contextType === 'domain' ? 'genuinely ambiguous or misspelled' : 'genuinely vague, ambiguous, misspelled, or too broad'}
 - Format each option as "[Specific Name] (brief clarifying description)"
 - Max 4 options, ordered by most likely interpretation first
 - "corrected" should be your best single guess if forced to pick one (for specific inputs, just clean up the formatting)
@@ -1502,7 +1510,9 @@ Return ONLY valid JSON, no markdown, no explanation.`;
   try {
     const responseText = await callApi(prompt, { jsonMode: true, startsSearch: true });
     const result = safeJsonParse(responseText);
-    return result || { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
+    if (!result) return { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
+    // Models sometimes list options for input they've just said is clear
+    return result.isAmbiguous ? result : { ...result, options: [] };
   } catch {
     return { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
   }

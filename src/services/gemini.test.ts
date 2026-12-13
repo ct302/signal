@@ -1,4 +1,4 @@
-import { askTutor } from './gemini';
+import { askTutor, checkAmbiguity } from './gemini';
 
 test('the tutor is given the lesson the user is looking at', async () => {
   localStorage.setItem('signalProviderConfig', JSON.stringify({ provider: 'cloud', apiKey: 'test', model: 'test-model' }));
@@ -16,4 +16,11 @@ test('the tutor is given the lesson the user is looking at', async () => {
   expect(answer).toBe('Sure.');
   expect(prompt).toContain('SVD factors a matrix.');
   expect(prompt).toContain('Bill Walsh broke down film.');
+});
+
+test('clear input never asks "did you mean", even if the model lists options', async () => {
+  localStorage.setItem('signalProviderConfig', JSON.stringify({ provider: 'cloud', apiKey: 'test', model: 'test-model' }));
+  const content = JSON.stringify({ isValid: true, isAmbiguous: false, options: ['Cooking'], corrected: 'Cooking', emoji: '*' });
+  (global as any).fetch = async () => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) });
+  expect((await checkAmbiguity('Cooking', 'domain')).options).toEqual([]);
 });
