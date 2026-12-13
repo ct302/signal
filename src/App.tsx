@@ -55,6 +55,7 @@ import {
   ProcessedWord,
   Position,
   ContextData,
+  AnalogyBreak,
   CondensedData,
   TutorHistoryEntry,
   TutorResponse,
@@ -108,6 +109,7 @@ import {
   isOnFreeTier,
   FreeTierExhaustedError,
   generateSemanticColorMap,
+  generateAnalogyBreak,
 } from './services';
 
 // Components
@@ -116,6 +118,7 @@ import {
   Header,
   HistoryPanel,
   ContextCard,
+  AnalogyBreakCard,
   DisambiguationModal,
   QuizModal,
   SynthesisModal,
@@ -254,6 +257,7 @@ export default function App() {
     showHistory,
     setShowHistory,
     saveToHistory,
+    addToHistoryItem,
     deleteHistoryItem
   } = useHistory();
   const {
@@ -363,6 +367,8 @@ export default function App() {
   const [analogyProcessedWords, setAnalogyProcessedWords] = useState<ProcessedWord[]>([]);
   const [contextData, setContextData] = useState<ContextData | null>(null);
   const [condensedData, setCondensedData] = useState<CondensedData | null>(null);
+  const [analogyBreak, setAnalogyBreak] = useState<AnalogyBreak | null>(null);
+  const [isBreakLoading, setIsBreakLoading] = useState(false);
   const [synthesisOneLiner, setSynthesisOneLiner] = useState("");
   const [synthesisSummary, setSynthesisSummary] = useState("");
   const [synthesisDeep, setSynthesisDeep] = useState("");
@@ -1004,6 +1010,8 @@ export default function App() {
     setSynthesisDeep('');
     setSynthesisCitation('');
     setCondensedData(null);
+    setAnalogyBreak(null);
+    setIsBreakLoading(false);
     setSymbolGuide([]);
     setSemanticColorMap(null); // its ids refer to the previous concept map
 
@@ -1152,6 +1160,7 @@ export default function App() {
   const loadContent = (data: any, topicName: string) => {
     loadCoreContent(data, topicName, 50);
     loadEnrichmentContent(data, topicName);
+    setAnalogyBreak(data.analogy_break || null); // lessons saved before this existed don't have one
   };
 
   // Handlers
@@ -1233,6 +1242,19 @@ export default function App() {
     const techText = findContext(coreResult, ["technical_explanation", "technicalExplanation", "original", "technical"]) || '';
     const analText = findContext(coreResult, ["analogy_explanation", "analogyExplanation", "analogy"]) || '';
 
+    // Runs alongside enrichment, and neither waits for the other
+    setIsBreakLoading(true);
+    const breakRequest = generateAnalogyBreak(topicName, analogyDomain, complexity, {
+      technical_explanation: techText,
+      analogy_explanation: analText
+    }).catch(() => null).then(result => {
+      if (isCurrent()) {
+        setAnalogyBreak(result);
+        setIsBreakLoading(false);
+      }
+      return result;
+    });
+
     setIsEnrichmentLoading(true);
     try {
       let enrichmentResult: any = null;
@@ -1246,7 +1268,8 @@ export default function App() {
       }
 
       // Save core + enrichment, or core alone if enrichment failed
-      saveToHistory(enrichmentResult ? { ...coreResult, ...enrichmentResult } : coreResult, topicName, analogyDomain);
+      const historyId = saveToHistory(enrichmentResult ? { ...coreResult, ...enrichmentResult } : coreResult, topicName, analogyDomain);
+      breakRequest.then(result => result && addToHistoryItem(historyId, { analogy_break: result }));
       if (!enrichmentResult || !isCurrent()) return;
 
       loadEnrichmentContent(enrichmentResult, topicName);
@@ -1289,6 +1312,8 @@ export default function App() {
     setTutorResponse(null);
     setContextData(null);
     setCondensedData(null);
+    setAnalogyBreak(null);
+    setIsBreakLoading(false);
 
     const controller = new AbortController();
     let lastPreviewAt = 0;
@@ -2542,6 +2567,8 @@ export default function App() {
     setAnalogyExplanation("");
     setContextData(null);
     setCondensedData(null);
+    setAnalogyBreak(null);
+    setIsBreakLoading(false);
   };
 
   // Check if morph should be locked (definition popup open OR user is selecting text)
@@ -2657,6 +2684,8 @@ export default function App() {
     setAnalogyExplanation("");
     setContextData(null);
     setCondensedData(null);
+    setAnalogyBreak(null);
+    setIsBreakLoading(false);
     setSynthesisOneLiner("");
     setSynthesisSummary("");
     setSynthesisDeep("");
@@ -4934,6 +4963,17 @@ export default function App() {
                   </div>
                 )}
               </div>
+
+              {/* Where the analogy stops being true */}
+              {!isStudyGuideMode && (analogyBreak || isBreakLoading) && (
+                <AnalogyBreakCard
+                  key={analogyBreak?.reality || 'loading'} // a new lesson starts a fresh question
+                  analogyBreak={analogyBreak}
+                  domain={analogyDomain}
+                  domainEmoji={domainEmoji}
+                  isDarkMode={isDarkMode}
+                />
+              )}
 
               {/* Insight Takeaway */}
               {!isStudyGuideMode && contextData && (

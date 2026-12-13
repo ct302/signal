@@ -65,7 +65,7 @@ test('an 11th search is refused', async () => {
 });
 
 test('a client that never marks searches still hits the call ceiling', async () => {
-  for (let i = 0; i < 60; i++) expect((await call()).statusCode).toBe(200);
+  for (let i = 0; i < 80; i++) expect((await call()).statusCode).toBe(200);
   expect((await call()).statusCode).toBe(403);
 });
 

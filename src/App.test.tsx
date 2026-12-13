@@ -10,6 +10,7 @@ jest.mock('./services', () => ({
   enrichDomainOnSelection: jest.fn(),
   generateAnalogyCore: jest.fn(),
   generateAnalogyEnrichment: jest.fn(),
+  generateAnalogyBreak: jest.fn(),
   generateSemanticColorMap: jest.fn(),
   askTutor: jest.fn()
 }));
@@ -52,6 +53,7 @@ beforeEach(async () => {
     finishEnrichment[topic] = () => resolve(enrichment(topic) as any);
   }));
   mocked.generateSemanticColorMap.mockResolvedValue(null);
+  mocked.generateAnalogyBreak.mockResolvedValue(null);
 
   render(<App />);
   const domainInput = screen.getByPlaceholderText(/e\.g\., NFL/);
@@ -174,4 +176,80 @@ test('leaving a search cancels its stream', async () => {
 
   expect(streams[0].signal.aborted).toBe(true);
   expect(screen.queryByText(/Too late/)).not.toBeInTheDocument();
+});
+
+const breakFor = (topic: string) => ({
+  holds: `${topic} holds`,
+  breaksWhere: `${topic} breaks here`,
+  reality: `${topic} reality`,
+  claims: [
+    { text: `${topic} fact`, isTrap: false, why: 'it is so' },
+    { text: `${topic} trap`, isTrap: true, why: 'it is not so' },
+    { text: `${topic} other fact`, isTrap: false, why: 'it is also so' }
+  ]
+});
+
+test('the learner tries to spot the trap before the answer is shown', async () => {
+  mocked.generateAnalogyBreak.mockImplementation(async topic => breakFor(topic));
+  await search('Alpha');
+
+  expect(screen.getByText(/Where the Sailing story could fool you/)).toBeInTheDocument();
+  expect(screen.queryByText('Alpha reality')).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByText('Alpha trap'));
+  expect(screen.getByText('You caught it.')).toBeInTheDocument();
+  expect(screen.getByText('Alpha reality')).toBeInTheDocument();
+
+  // The next lesson asks a fresh question
+  await search('Beta');
+  expect(screen.getByText('Beta trap')).toBeInTheDocument();
+  expect(screen.queryByText('You caught it.')).not.toBeInTheDocument();
+  expect(screen.queryByText('Beta reality')).not.toBeInTheDocument();
+});
+
+test('a wrong pick and skipping both lead to the explanation', async () => {
+  mocked.generateAnalogyBreak.mockImplementation(async topic => breakFor(topic));
+  await search('Alpha');
+  fireEvent.click(screen.getByText('Alpha fact'));
+  expect(screen.getByText(/That one is true/)).toBeInTheDocument();
+  expect(screen.getByText('Alpha breaks here')).toBeInTheDocument();
+
+  await search('Beta');
+  fireEvent.click(screen.getByText('Just show me'));
+  expect(screen.getByText('Beta breaks here')).toBeInTheDocument();
+});
+
+test('the lesson shows without waiting for the break, and survives without one', async () => {
+  let finishBreak: (value: any) => void = () => {};
+  mocked.generateAnalogyBreak.mockImplementation(() => new Promise(resolve => { finishBreak = resolve; }));
+  await search('Alpha');
+  expect(document.body.textContent).toContain('Alpha technical');
+  expect(screen.getByText(/Checking where this analogy/)).toBeInTheDocument();
+
+  finishBreak(null);
+  await flush();
+  expect(screen.queryByText(/Checking where this analogy/)).not.toBeInTheDocument();
+  expect(document.body.textContent).toContain('Alpha technical');
+});
+
+test('a late break is saved with its own lesson and never shown on another', async () => {
+  const finishBreak: Record<string, () => void> = {};
+  mocked.generateAnalogyBreak.mockImplementation(topic => new Promise(resolve => {
+    finishBreak[topic] = () => resolve(breakFor(topic));
+  }));
+  await search('Alpha');
+  finishEnrichment.Alpha();
+  await flush();
+  await search('Beta');
+  finishEnrichment.Beta();
+  finishBreak.Beta();
+  await flush();
+  finishBreak.Alpha();
+  await flush();
+
+  expect(screen.getByText('Beta trap')).toBeInTheDocument();
+  expect(screen.queryByText('Alpha trap')).not.toBeInTheDocument();
+  const saved = JSON.parse(localStorage.getItem('signalHistory') || '[]');
+  expect(saved.map((item: any) => [item.topic, item.data.analogy_break?.reality]))
+    .toEqual([['Beta', 'Beta reality'], ['Alpha', 'Alpha reality']]);
 });

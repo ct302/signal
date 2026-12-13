@@ -16,3 +16,4 @@ export * from './StudyGuide';
 export * from './SkeletonLoader';
 export * from './StreamingPreview';
 export * from './FontPicker';
+export * from './AnalogyBreakCard';

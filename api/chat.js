@@ -1,7 +1,7 @@
 // Free tier configuration
 //
 // The user-facing unit is a SEARCH, not an API call: one search fans out into
-// several calls (ambiguity check, core, enrichment, colour map). So the client
+// several calls (ambiguity check, core, enrichment, colour map, analogy break). So the client
 // marks the request that starts a search with X-Signal-Primary and only those
 // count. That makes the number shown in the UI exact instead of a guess.
 //
@@ -11,7 +11,7 @@
 // omits the header still can't get more than roughly the same amount of work.
 // Whichever limit is hit first wins.
 const FREE_TIER_DAILY_LIMIT = 10;         // searches per IP per day
-const MAX_CALLS_PER_SEARCH = 6;           // generous upper bound on fan-out
+const MAX_CALLS_PER_SEARCH = 8;           // generous upper bound on fan-out
 const FREE_TIER_CALL_CEILING = FREE_TIER_DAILY_LIMIT * MAX_CALLS_PER_SEARCH;
 
 // Per-request caps. The body comes from the browser, so without these anyone
@@ -214,7 +214,7 @@ async function incrementCounter(ip, kind) {
 
 const burstStore = new Map();
 const BURST_WINDOW_MS = 60 * 1000;
-const BURST_MAX = 10;
+const BURST_MAX = 16; // two quick searches, at up to 8 calls each
 
 function checkBurstLimit(ip) {
   const now = Date.now();

@@ -1,7 +1,7 @@
 import { DEFAULT_OLLAMA_ENDPOINT, STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims } from '../utils';
 import { stripMathSymbols } from '../utils/text';
-import { AmbiguityResult, QuizData, QuizDifficulty, ProviderConfig, OllamaModel, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
+import { AmbiguityResult, AnalogyBreak, QuizData, QuizDifficulty, ProviderConfig, OllamaModel, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
 
 // ============================================
 // CIRCUIT BREAKER PATTERN
@@ -275,6 +275,7 @@ interface ApiCallOptions {
   isEnrichment?: boolean; // Enrichment calls don't count against free tier daily limit
   onText?: (textSoFar: string) => void; // Stream the reply, reporting the text as it grows (cloud providers only)
   signal?: AbortSignal; // Cancels the request
+  freeTierModel?: string; // Preferred model on the free tier. Users with their own key always get the model they chose
   isPrimary?: boolean; // Marks the call that starts a user-initiated search — only these count toward the free tier limit
 }
 
@@ -348,8 +349,9 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
   validateApiKey(baseConfig);
 
   // For cloud providers, use circuit breaker to select available model (fallback chain)
+  const preferredModel = (shouldUseProxy() && options.freeTierModel) || baseConfig.model;
   const effectiveModel = baseConfig.provider === 'cloud'
-    ? getAvailableModel(baseConfig.model)
+    ? getAvailableModel(preferredModel)
     : baseConfig.model;
 
   // Create effective config with potentially different model
@@ -358,8 +360,8 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
     model: effectiveModel
   };
 
-  if (effectiveModel !== baseConfig.model) {
-    console.log(`[callApi] Using fallback model: ${effectiveModel} (original: ${baseConfig.model})`);
+  if (baseConfig.provider === 'cloud' && effectiveModel !== preferredModel) {
+    console.log(`[callApi] Using fallback model: ${effectiveModel} (original: ${preferredModel})`);
   }
 
   const url = buildApiUrl(config);
@@ -1206,6 +1208,108 @@ Return ONLY valid JSON.`;
     isEnrichment: true // Don't count against free tier daily limit
   });
   return safeJsonParse(text);
+};
+
+// The default free-tier model gets subtle facts wrong here and then approves its own
+// mistakes. This one is already on the proxy's allowed list (see api/chat.js).
+const BREAK_MODEL = 'google/gemini-3.1-flash-lite';
+const BREAK_ATTEMPTS = 2;
+
+/**
+ * BREAK: Find where the lesson's analogy stops being true, and turn it into a
+ * "spot the trap" question. Runs in the background. Returns null on any failure,
+ * so a lesson never depends on it.
+ */
+export const generateAnalogyBreak = async (
+  topic: string,
+  domain: string,
+  complexity: number,
+  lesson: { technical_explanation: string; analogy_explanation: string }
+): Promise<AnalogyBreak | null> => {
+  const shortDomain = getShortDomain(domain);
+  const reader = complexity === 5
+    ? 'a 5-year-old. Use only words a young child knows, and very short sentences'
+    : complexity === 100
+      ? 'an expert who wants precision. Pick a subtle break, not an obvious one'
+      : 'a curious adult who is new to this topic';
+
+  const prompt = `You are a careful teacher of "${topic}". A learner has just read this lesson, which explains it through ${shortDomain}. Every analogy misleads somewhere. Find the place where THIS one would fool them.
+
+THE REAL EXPLANATION:
+${lesson.technical_explanation.slice(0, 4000)}
+
+THE ${shortDomain.toUpperCase()} STORY:
+${lesson.analogy_explanation.slice(0, 4000)}
+
+Work in this order:
+1. Recall how ${topic} really works, using your own knowledge and not only the lesson.
+2. List three DIFFERENT places where following the story would lead to a wrong prediction about ${topic}. Look at: what is made new versus picked from what exists, what is used up or lost, what order things happen in, what is exact or approximate, what can be undone, one part versus the whole system, who notices a problem and who fixes it, what causes what, whether there is a goal.
+3. Pick the one whose wrong prediction would do the most damage. "A person decides in the story, but nothing decides in ${topic}" is the obvious answer, so pick it only if it is a famous misconception about ${topic}. Never pick a surface difference such as "there are no ${shortDomain} people in it".
+4. Turn it into a question that tests understanding, not memory: the trap is a wrong PREDICTION about a small, concrete situation.
+
+Write for ${reader}. Speak directly to them as "you", in everyday words.
+
+Return ONLY this JSON:
+{
+  "candidates": ["Break 1 and the wrong prediction it causes, under 25 words", "Break 2", "Break 3"],
+  "holds": "One sentence: what the story gets right about ${topic}.",
+  "breaks_where": "One or two sentences: the specific person, event or detail in the story that has no match in ${topic}, and what it could make you believe.",
+  "reality": "Two sentences: what really happens in ${topic} instead, with one concrete example.",
+  "trap": {
+    "claim": "A concrete situation in ${topic} and the WRONG outcome the story would lead you to expect, under 30 words.",
+    "why": "One sentence: what would really happen in that situation."
+  },
+  "true_claims": [
+    { "claim": "A concrete situation in ${topic} and its CORRECT outcome, one that a beginner might doubt, under 30 words.", "why": "One sentence: why that is the outcome." },
+    { "claim": "A second one, about a different aspect.", "why": "..." },
+    { "claim": "A third one, about a different aspect.", "why": "..." }
+  ]
+}
+
+RULES:
+- The trap must use a different example from the one in "reality", so reading the explanation is not enough to know the answer.
+- A sceptical expert will look for an exception to EVERY sentence, including each "why". The trap must be FALSE in every ordinary case and everything else must be TRUE in every ordinary case. Say "usually" or "by default" where exceptions exist. Avoid "every", "all", "always", "never", "only" and "strictly".
+- If the trap is possible in some versions of ${topic}, or is a real disagreement between experts, choose a different break.
+- Claims are about ${topic} itself. Do not mention ${shortDomain} or the story in them.
+- The claims must look alike in length, tone and confidence. Avoid giveaway words in the trap such as "consciously", "intelligently", "chooses", "simply" or "magically".
+- Plain English only: no LaTeX, formulas, symbols, asterisks or other formatting. Write "5 dollars", not "$5".`;
+
+  const ask = async (text: string) =>
+    safeJsonParse(await callApi(text, { jsonMode: true, isEnrichment: true, freeTierModel: BREAK_MODEL }));
+
+  try {
+    let feedback = '';
+    for (let attempt = 0; attempt < BREAK_ATTEMPTS; attempt++) {
+      const draft = parseAnalogyBreak(await ask(prompt + feedback));
+      if (!draft) continue;
+
+      // Telling a learner they're wrong when they're right is worse than showing
+      // nothing, so a second call judges the statements without seeing the answers.
+      const statements = statementsToVerify(draft);
+      const check = await ask(`You are a strict examiner in "${topic}". Judge each statement on its own, using your own expert knowledge. Some of them contradict each other.
+
+${statements.map((statement, i) => `${i + 1}. ${statement}`).join('\n')}
+
+For each statement, first look for a counterexample or an exception, then give a verdict:
+- "true": correct in every ordinary case
+- "false": incorrect in every ordinary case
+- "depends": correct in some ordinary cases and not in others, or loosely worded enough to argue about
+When the verdict is "depends", also give a "fix": the same statement, reworded as little as possible so that it is true. Keep it in plain English and about the same length.
+
+Return ONLY this JSON, with one entry per statement in the same order:
+{"verdicts": [{"reason": "under 20 words", "verdict": "true" | "false" | "depends", "fix": "only for depends"}]}`);
+
+      const verified = keepVerifiedClaims(draft, check?.verdicts);
+      if (verified) return verified;
+
+      const trap = draft.claims.find(claim => claim.isTrap);
+      feedback = `\n\nA previous attempt was rejected by an examiner. Its trap was "${trap?.text}" and the examiner's notes were: ${JSON.stringify(check?.verdicts ?? 'none').slice(0, 1500)}. Choose a DIFFERENT break whose trap is plainly false, and word everything else more carefully.`;
+    }
+    return null;
+  } catch (e) {
+    console.warn('Could not work out where the analogy breaks (non-critical):', e);
+    return null;
+  }
 };
 
 /**

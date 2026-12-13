@@ -92,6 +92,21 @@ export interface ContextData {
   narrative: string;
 }
 
+/** One statement in the "spot the trap" question. The trap is what the analogy wrongly suggests. */
+export interface AnalogyClaim {
+  text: string;
+  isTrap: boolean;
+  why: string;
+}
+
+/** Where a lesson's analogy stops being true. */
+export interface AnalogyBreak {
+  holds: string;        // What the analogy gets right
+  breaksWhere: string;  // The part of the story with no real counterpart
+  reality: string;      // What actually happens instead
+  claims: AnalogyClaim[];
+}
+
 export interface MnemonicData {
   phrase: string;           // The memorable phrase/acronym (e.g., "EEDDR")
   breakdown: string[];      // What each letter means (matching bullets order)

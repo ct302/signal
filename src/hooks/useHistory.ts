@@ -27,7 +27,7 @@ export const useHistory = () => {
     }
   }, [updateHistory]);
 
-  const saveToHistory = useCallback((data: any, topicName: string, domain: string) => {
+  const saveToHistory = useCallback((data: any, topicName: string, domain: string): number => {
     const newEntry: HistoryItem = {
       id: Date.now(),
       topic: topicName,
@@ -44,6 +44,17 @@ export const useHistory = () => {
     } else {
       setTimeout(persist, 0);
     }
+    return newEntry.id;
+  }, [updateHistory]);
+
+  // Adds a part of the lesson that finished after the entry was saved.
+  // Does nothing if the entry has been deleted since.
+  const addToHistoryItem = useCallback((id: number, extra: object) => {
+    if (!historyRef.current.some(item => item.id === id)) return;
+    updateHistory(historyRef.current.map(item =>
+      item.id === id ? { ...item, data: { ...item.data, ...extra } } : item
+    ));
+    localStorage.setItem(STORAGE_KEYS.HISTORY, JSON.stringify(historyRef.current));
   }, [updateHistory]);
 
   const deleteHistoryItem = useCallback((e: React.MouseEvent, id: number) => {
@@ -63,6 +74,7 @@ export const useHistory = () => {
     showHistory,
     setShowHistory,
     saveToHistory,
+    addToHistoryItem,
     deleteHistoryItem,
     clearHistory
   };
