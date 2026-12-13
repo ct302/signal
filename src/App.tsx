@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
+  HardDrive,
   Eye,
   Zap,
   AlignLeft,
@@ -73,6 +74,7 @@ import {
 
 // Constants
 import {
+  PROVIDER_CHANGED_EVENT,
   STOP_WORDS,
   LATEX_REGEX,
   CONCEPT_COLORS,
@@ -108,6 +110,9 @@ import {
   subscribeToFreeTier,
   isOnFreeTier,
   FreeTierExhaustedError,
+  OllamaError,
+  getLocalModel,
+  isCloudModel,
   generateSemanticColorMap,
   generateAnalogyBreak,
 } from './services';
@@ -524,6 +529,17 @@ export default function App() {
   const [freeTierRemaining, setFreeTierRemaining] = useState<number | null>(null);
   const [freeTierLimit, setFreeTierLimit] = useState(5);
   const [showFreeTierModal, setShowFreeTierModal] = useState(false);
+  const [localModel, setLocalModel] = useState(() => getLocalModel()?.model || '');
+
+  useEffect(() => {
+    const onProviderChange = () => {
+      setLocalModel(getLocalModel()?.model || '');
+      setApiError(null); // an old connection error no longer applies
+      setShowFreeTierModal(false);
+    };
+    window.addEventListener(PROVIDER_CHANGED_EVENT, onProviderChange);
+    return () => window.removeEventListener(PROVIDER_CHANGED_EVENT, onProviderChange);
+  }, []);
 
   // Subscribe to free tier state changes
   useEffect(() => {
@@ -1242,7 +1258,15 @@ export default function App() {
     const techText = findContext(coreResult, ["technical_explanation", "technicalExplanation", "original", "technical"]) || '';
     const analText = findContext(coreResult, ["analogy_explanation", "analogyExplanation", "analogy"]) || '';
 
-    // Runs alongside enrichment, and neither waits for the other
+    const enrichmentRequest = generateAnalogyEnrichment(topicName, analogyDomain, complexity, {
+      technical_explanation: techText,
+      analogy_explanation: analText
+    }).catch(err => {
+      console.warn('Enrichment failed (core content still visible):', err);
+      return null;
+    });
+
+    // Neither waits for the other. Enrichment goes first because a local model takes them in turn
     setIsBreakLoading(true);
     const breakRequest = generateAnalogyBreak(topicName, analogyDomain, complexity, {
       technical_explanation: techText,
@@ -1257,15 +1281,7 @@ export default function App() {
 
     setIsEnrichmentLoading(true);
     try {
-      let enrichmentResult: any = null;
-      try {
-        enrichmentResult = await generateAnalogyEnrichment(topicName, analogyDomain, complexity, {
-          technical_explanation: techText,
-          analogy_explanation: analText
-        });
-      } catch (err) {
-        console.warn('Enrichment failed (core content still visible):', err);
-      }
+      const enrichmentResult: any = await enrichmentRequest;
 
       // Save core + enrichment, or core alone if enrichment failed
       const historyId = saveToHistory(enrichmentResult ? { ...coreResult, ...enrichmentResult } : coreResult, topicName, analogyDomain);
@@ -1365,6 +1381,12 @@ export default function App() {
         return;
       }
 
+      if (e instanceof OllamaError) {
+        setApiError(e.message);
+        setIsLoading(false);
+        return;
+      }
+
       // Reassurance suffix for free tier users - failed searches don't count
       const freeTierNote = isOnFreeTier() ? " This may not have counted against your free tier." : "";
 
@@ -1448,6 +1470,8 @@ export default function App() {
       if (e instanceof ApiError) {
         const freeTierNote = isOnFreeTier() ? " This didn't count against your free tier." : "";
         setApiError(`Regeneration failed (${e.status}).${freeTierNote} Please try again.`);
+      } else if (e instanceof OllamaError) {
+        setApiError(e.message);
       } else {
         setApiError("Regeneration failed. Please try again.");
       }
@@ -3527,6 +3551,8 @@ export default function App() {
   // Domain Selection Screen
   if (!hasSelectedDomain) {
     return (
+      <>
+      <div className="fixed top-3 right-3 z-40"><Settings isDarkMode={false} /></div>
       <DomainSelection
         tempDomainInput={tempDomainInput}
         setTempDomainInput={setTempDomainInput}
@@ -3539,6 +3565,7 @@ export default function App() {
         onMicClick={isDomainListening ? stopDomainListening : startDomainListening}
         isMicSupported={isDomainMicSupported}
       />
+      </>
     );
   }
 
@@ -3633,6 +3660,18 @@ export default function App() {
         </div>
       )}
 
+      {/* Local Model Badge */}
+      {localModel && !isImmersive && (
+        <div className="max-w-4xl mx-auto px-3 md:px-4 pt-2">
+          <div className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium ${
+            isDarkMode ? 'bg-emerald-900/50 text-emerald-300' : 'bg-emerald-100 text-emerald-800'
+          }`}>
+            <HardDrive size={12} />
+            {isCloudModel(localModel) ? `Using ${localModel} through Ollama` : `Using ${localModel} on this computer`}
+          </div>
+        </div>
+      )}
+
       {/* Free Tier Badge */}
       {isOnFreeTier() && freeTierRemaining !== null && !isImmersive && (
         <div className={`max-w-4xl mx-auto px-3 md:px-4 pt-2`}>
@@ -3675,7 +3714,11 @@ export default function App() {
                 renderRichText={renderRichText}
               />
             ) : (
-              <SkeletonLoader isDarkMode={isDarkMode} domain={analogyDomain} />
+              <SkeletonLoader
+                isDarkMode={isDarkMode}
+                domain={analogyDomain}
+                note={localModel && `${localModel} is working on your lesson. The first one takes longer while the model loads.`}
+              />
             )
           )}
 

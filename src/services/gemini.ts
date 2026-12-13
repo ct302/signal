@@ -1,7 +1,9 @@
-import { DEFAULT_OLLAMA_ENDPOINT, STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
+import { STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
 import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims } from '../utils';
 import { stripMathSymbols } from '../utils/text';
-import { AmbiguityResult, AnalogyBreak, QuizData, QuizDifficulty, ProviderConfig, OllamaModel, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
+import { chatWithOllama } from './ollama';
+import { CORE_SCHEMA, ENRICHMENT_SCHEMA } from './lessonSchemas';
+import { AmbiguityResult, AnalogyBreak, QuizData, QuizDifficulty, ProviderConfig, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
 
 // ============================================
 // CIRCUIT BREAKER PATTERN
@@ -209,7 +211,20 @@ const hasUserApiKey = (): boolean => {
  * Use proxy in production UNLESS user has configured their own API key
  */
 const shouldUseProxy = (): boolean => {
-  return isProduction() && !hasUserApiKey();
+  return isProduction() && !hasUserApiKey() && !getLocalModel();
+};
+
+/**
+ * The Ollama setup if the user runs Signal on their own computer, otherwise null.
+ * Nothing about the free tier applies to them.
+ */
+export const getLocalModel = (): ProviderConfig | null => {
+  try {
+    const config = JSON.parse(localStorage.getItem(STORAGE_KEYS.PROVIDER_CONFIG) || 'null');
+    return config?.provider === 'ollama' ? config : null;
+  } catch {
+    return null;
+  }
 };
 
 // Get stored provider config
@@ -233,8 +248,7 @@ const getProviderConfig = (): ProviderConfig => {
     provider: 'cloud' as const,
     apiKey: '',
     model: defaultModel,
-    baseUrl: 'https://openrouter.ai/api/v1',
-    ollamaEndpoint: DEFAULT_OLLAMA_ENDPOINT
+    baseUrl: 'https://openrouter.ai/api/v1'
   };
 };
 
@@ -254,9 +268,6 @@ const validateApiKey = (config: ProviderConfig): void => {
 
 // Build API URL based on provider
 const buildApiUrl = (config: ProviderConfig): string => {
-  if (config.provider === 'ollama') {
-    return `${config.ollamaEndpoint || DEFAULT_OLLAMA_ENDPOINT}/api/generate`;
-  }
   // In production, use server-side proxy to keep API key secure
   if (shouldUseProxy()) {
     return '/api/chat';
@@ -269,28 +280,21 @@ const buildApiUrl = (config: ProviderConfig): string => {
 // Options for API calls
 interface ApiCallOptions {
   jsonMode?: boolean;
+  schema?: object; // The exact shape of the reply. Enforced by local models, ignored by cloud ones
   webSearch?: boolean; // Enable OpenRouter web search plugin
   searchPrompt?: string; // Custom prompt for how to integrate web search results
   maxResults?: number; // Number of web search results (default 3, max 10 for Mastery Mode)
   isEnrichment?: boolean; // Enrichment calls don't count against free tier daily limit
-  onText?: (textSoFar: string) => void; // Stream the reply, reporting the text as it grows (cloud providers only)
+  onText?: (textSoFar: string) => void; // Stream the reply, reporting the text as it grows 
   signal?: AbortSignal; // Cancels the request
   freeTierModel?: string; // Preferred model on the free tier. Users with their own key always get the model they chose
+  startsSearch?: boolean; // A new search is beginning, so a local model drops work left over from the last one
   isPrimary?: boolean; // Marks the call that starts a user-initiated search — only these count toward the free tier limit
 }
 
 // Build request body based on provider
 const buildRequestBody = (prompt: string, config: ProviderConfig, options: ApiCallOptions = {}): object => {
   const { jsonMode = false, webSearch = false, searchPrompt, maxResults = 3 } = options;
-
-  if (config.provider === 'ollama') {
-    return {
-      model: config.model,
-      prompt: prompt,
-      stream: false,
-      ...(jsonMode && { format: 'json' })
-    };
-  }
 
   // Cloud provider - OpenAI-compatible format (works with OpenRouter, OpenAI, Groq, Together, etc.)
   const body: Record<string, any> = {
@@ -327,22 +331,28 @@ const buildHeaders = (config: ProviderConfig): Record<string, string> => {
       headers['X-Title'] = 'Signal Analogy Engine';
     }
   }
-  // Ollama doesn't need auth headers
-
   return headers;
 };
 
 // Extract response text based on provider
-const extractResponseText = (data: any, config: ProviderConfig): string => {
-  if (config.provider === 'ollama') {
-    return data.response || '';
-  }
+const extractResponseText = (data: any): string => {
   // Cloud provider - OpenAI-compatible response format
   return data.choices?.[0]?.message?.content || '';
 };
 
 // Unified API call with enhanced error handling and circuit breaker
 const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<string> => {
+  const localConfig = getLocalModel();
+  if (localConfig) {
+    return chatWithOllama(prompt, localConfig, {
+      format: options.jsonMode ? options.schema || 'json' : undefined,
+      onText: options.onText,
+      signal: options.signal,
+      isBackground: options.isEnrichment,
+      startsSearch: options.startsSearch || options.isPrimary
+    });
+  }
+
   const baseConfig = getProviderConfig();
 
   // Validate API key is present (throws user-friendly error if missing)
@@ -350,9 +360,7 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
 
   // For cloud providers, use circuit breaker to select available model (fallback chain)
   const preferredModel = (shouldUseProxy() && options.freeTierModel) || baseConfig.model;
-  const effectiveModel = baseConfig.provider === 'cloud'
-    ? getAvailableModel(preferredModel)
-    : baseConfig.model;
+  const effectiveModel = getAvailableModel(preferredModel);
 
   // Create effective config with potentially different model
   const config: ProviderConfig = {
@@ -360,7 +368,7 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
     model: effectiveModel
   };
 
-  if (baseConfig.provider === 'cloud' && effectiveModel !== preferredModel) {
+  if (effectiveModel !== preferredModel) {
     console.log(`[callApi] Using fallback model: ${effectiveModel} (original: ${preferredModel})`);
   }
 
@@ -408,7 +416,7 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
     const isStream = options.onText && response.headers.get('Content-Type')?.includes('text/event-stream');
     const result = isStream
       ? await readChatStream(response, options.onText!)
-      : extractResponseText(await response.json(), config);
+      : extractResponseText(await response.json());
 
     // Check for empty response (some models return empty on overload)
     if (!result || result.trim() === '') {
@@ -665,22 +673,6 @@ export const enrichDomainOnSelection = async (domain: string): Promise<CachedDom
     wasEnriched: isGranular, // Marks that this domain has granular signals
     enrichedAt: new Date()
   };
-};
-
-/**
- * Fetch available Ollama models
- */
-export const fetchOllamaModels = async (endpoint?: string): Promise<OllamaModel[]> => {
-  const baseUrl = endpoint || DEFAULT_OLLAMA_ENDPOINT;
-  try {
-    const response = await fetch(`${baseUrl}/api/tags`);
-    if (!response.ok) throw new Error('Failed to fetch Ollama models');
-    const data = await response.json();
-    return data.models || [];
-  } catch (error) {
-    console.error('Error fetching Ollama models:', error);
-    return [];
-  }
 };
 
 /**
@@ -1110,6 +1102,7 @@ RULES:
 
   const text = await callApi(corePrompt, {
     jsonMode: true,
+    schema: CORE_SCHEMA,
     webSearch: needsWebSearch,
     searchPrompt: searchPromptText,
     ...streaming,
@@ -1205,6 +1198,7 @@ Return ONLY valid JSON.`;
 
   const text = await callApi(enrichmentPrompt, {
     jsonMode: true,
+    schema: ENRICHMENT_SCHEMA,
     isEnrichment: true // Don't count against free tier daily limit
   });
   return safeJsonParse(text);
@@ -1395,7 +1389,7 @@ Rules:
 - In the analogy text, find the CORRESPONDING words that map to the same concept`;
     }
 
-    const text = await callApi(prompt, { jsonMode: true });
+    const text = await callApi(prompt, { jsonMode: true, isEnrichment: true });
     const result = safeJsonParse(text);
     if (!result || !Array.isArray(result.concept_colors)) return null;
 
@@ -1506,7 +1500,7 @@ Return JSON: { "isValid": bool, "isAmbiguous": bool, "options": [string] (max 4)
 Return ONLY valid JSON, no markdown, no explanation.`;
 
   try {
-    const responseText = await callApi(prompt, { jsonMode: true});
+    const responseText = await callApi(prompt, { jsonMode: true, startsSearch: true });
     const result = safeJsonParse(responseText);
     return result || { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
   } catch {
@@ -1846,9 +1840,9 @@ export const checkDomainProximity = async (topic: string, domain: string): Promi
     return getProximityResult(domain, `"${topic}" is in the same category as "${domain}" - try learning something outside of ${domainCategory}!`);
   }
 
-  // For free-tier users, skip the LLM check entirely — client-side heuristics are good enough
-  // This saves 2-5 seconds on the critical path before the main API call starts
-  if (isOnFreeTier()) {
+  // For free-tier users and local models, skip the LLM check entirely — client-side heuristics
+  // are good enough. This saves 2-5 seconds on the critical path before the main call starts
+  if (isOnFreeTier() || getLocalModel()) {
     return { isTooClose: false };
   }
 

@@ -3,6 +3,9 @@ import type { FontPreset } from '../types';
 // API Configuration - Now dynamic via ProviderConfig
 export const DEFAULT_OLLAMA_ENDPOINT = 'http://localhost:11434';
 
+// Sent on window when the user saves different AI settings
+export const PROVIDER_CHANGED_EVENT = 'signal-provider-changed';
+
 // No default API keys - users must provide their own for security
 
 // OpenRouter models for demo/free tier (server-side proxy handles model selection)

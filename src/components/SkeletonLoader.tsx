@@ -4,6 +4,7 @@ import { Sparkles, Brain, Lightbulb, Zap, BookOpen } from 'lucide-react';
 interface SkeletonLoaderProps {
   isDarkMode: boolean;
   domain?: string;
+  note?: string;
 }
 
 // Rotating encouraging messages
@@ -24,7 +25,7 @@ const DOMAIN_MESSAGES: Record<string, string[]> = {
   'Music': ["Composing the melody...", "Finding the right key...", "Harmonizing concepts..."],
 };
 
-export const SkeletonLoader: React.FC<SkeletonLoaderProps> = ({ isDarkMode, domain }) => {
+export const SkeletonLoader: React.FC<SkeletonLoaderProps> = ({ isDarkMode, domain, note }) => {
   const [messageIndex, setMessageIndex] = useState(0);
   const [showDomainMessage, setShowDomainMessage] = useState(false);
 
@@ -63,6 +64,10 @@ export const SkeletonLoader: React.FC<SkeletonLoaderProps> = ({ isDarkMode, doma
           {displayMessage}
         </p>
       </div>
+
+      {note && (
+        <p className={`-mt-5 mb-8 text-center text-sm ${isDarkMode ? 'text-neutral-400' : 'text-neutral-500'}`}>{note}</p>
+      )}
 
       {/* Skeleton content */}
       <div className="space-y-6">

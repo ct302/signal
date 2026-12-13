@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import ReactDOM from 'react-dom';
-import { Settings as SettingsIcon, X, Eye, EyeOff, RefreshCw, Check, AlertCircle, ChevronDown, ChevronUp, Cloud, HardDrive } from 'lucide-react';
-import { ProviderConfig, ProviderType, OllamaModel } from '../types';
-import { DEFAULT_OLLAMA_ENDPOINT, STORAGE_KEYS } from '../constants';
-import { fetchOllamaModels } from '../services';
+import { Settings as SettingsIcon, X, Eye, EyeOff, Check, AlertCircle, ChevronDown, ChevronUp, Cloud, HardDrive } from 'lucide-react';
+import { ProviderConfig, ProviderType } from '../types';
+import { DEFAULT_OLLAMA_ENDPOINT, PROVIDER_CHANGED_EVENT, STORAGE_KEYS } from '../constants';
+import { warmUpOllama } from '../services';
+import { LocalModelPicker } from './LocalModelPicker';
 
 // Default base URL for cloud providers (OpenRouter)
 const DEFAULT_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -59,13 +60,12 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
   });
   const [showApiKey, setShowApiKey] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [ollamaModels, setOllamaModels] = useState<OllamaModel[]>([]);
-  const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saved' | 'error'>('idle');
   const [recentModels, setRecentModels] = useState<string[]>([]);
 
-  // Load config from localStorage on mount
+  // Load the saved config each time the panel opens, so closing it without saving discards changes
   useEffect(() => {
+    if (!isOpen) return;
     const stored = localStorage.getItem(STORAGE_KEYS.PROVIDER_CONFIG);
     if (stored) {
       try {
@@ -83,48 +83,20 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
           ollamaEndpoint: parsed.ollamaEndpoint || DEFAULT_OLLAMA_ENDPOINT
         });
 
-        if (parsed.provider === 'ollama') {
-          loadOllamaModels(parsed.ollamaEndpoint);
-        } else {
-          setRecentModels(getRecentModels());
-        }
+        setRecentModels(getRecentModels());
       } catch {
         setRecentModels(getRecentModels());
       }
     } else {
       setRecentModels(getRecentModels());
     }
-  }, []);
-
-  const loadOllamaModels = async (endpoint?: string) => {
-    setIsLoadingModels(true);
-    const models = await fetchOllamaModels(endpoint || config.ollamaEndpoint);
-    setOllamaModels(models);
-    setIsLoadingModels(false);
-
-    // Auto-select first model if none selected
-    if (models.length > 0 && !config.model) {
-      setConfig(prev => ({ ...prev, model: models[0].name }));
-    }
-  };
+  }, [isOpen]);
 
   const handleProviderChange = (provider: ProviderType) => {
-    if (provider === 'ollama') {
-      setConfig(prev => ({
-        ...prev,
-        provider,
-        model: ollamaModels[0]?.name || ''
-      }));
-      loadOllamaModels();
-    } else {
-      const recent = getRecentModels();
-      setRecentModels(recent);
-      setConfig(prev => ({
-        ...prev,
-        provider,
-        model: recent[0] || ''
-      }));
-    }
+    if (provider === config.provider) return;
+    // Swap models, so switching to local and back doesn't lose either choice
+    setConfig(prev => ({ ...prev, provider, model: prev.otherModel || '', otherModel: prev.model }));
+    if (provider === 'cloud') setRecentModels(getRecentModels());
   };
 
   const handleSave = () => {
@@ -136,6 +108,9 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
         saveModelToHistory(config.model);
         setRecentModels(getRecentModels());
       }
+
+      if (config.provider === 'ollama') warmUpOllama(config); // so the first search starts sooner
+      window.dispatchEvent(new Event(PROVIDER_CHANGED_EVENT));
 
       setSaveStatus('saved');
       // Close the modal after a brief delay to show the "saved" feedback
@@ -184,6 +159,7 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
           </h2>
           <button
             onClick={() => setIsOpen(false)}
+            aria-label="Close settings"
             className={`p-2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg transition-colors ${
               isDarkMode ? 'hover:bg-neutral-700 text-neutral-400' : 'hover:bg-neutral-100 text-neutral-500'
             }`}
@@ -220,7 +196,7 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
                 }`}
               >
                 <HardDrive size={28} />
-                <span className="font-medium">Local</span>
+                <span className="font-medium">This computer</span>
               </button>
             </div>
           </div>
@@ -332,66 +308,15 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
             </>
           )}
 
-          {/* Ollama Mode */}
+          {/* Local Mode */}
           {config.provider === 'ollama' && (
-            <>
-              {/* Endpoint */}
-              <div>
-                <label className={`block text-sm font-medium mb-2 ${isDarkMode ? 'text-neutral-300' : 'text-neutral-700'}`}>
-                  Ollama Endpoint
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={config.ollamaEndpoint || ''}
-                    onChange={(e) => setConfig(prev => ({ ...prev, ollamaEndpoint: e.target.value }))}
-                    placeholder="http://localhost:11434"
-                    className={`flex-1 px-3 py-2 rounded-lg border text-sm ${
-                      isDarkMode
-                        ? 'bg-neutral-700 border-neutral-600 text-white placeholder-neutral-500'
-                        : 'bg-white border-neutral-200 text-neutral-800 placeholder-neutral-400'
-                    }`}
-                  />
-                  <button
-                    onClick={() => loadOllamaModels()}
-                    disabled={isLoadingModels}
-                    className={`px-3 py-2 rounded-lg transition-colors ${
-                      isDarkMode ? 'bg-neutral-700 text-neutral-300 hover:bg-neutral-600' : 'bg-neutral-100 text-neutral-600 hover:bg-neutral-200'
-                    }`}
-                    title="Detect Models"
-                  >
-                    <RefreshCw size={16} className={isLoadingModels ? 'animate-spin' : ''} />
-                  </button>
-                </div>
-                {ollamaModels.length === 0 && !isLoadingModels && (
-                  <p className={`mt-1 text-xs ${isDarkMode ? 'text-amber-400' : 'text-amber-600'}`}>
-                    No models found. Is Ollama running?
-                  </p>
-                )}
-              </div>
-
-              {/* Model Selection */}
-              {ollamaModels.length > 0 && (
-                <div>
-                  <label className={`block text-sm font-medium mb-2 ${isDarkMode ? 'text-neutral-300' : 'text-neutral-700'}`}>
-                    Model
-                  </label>
-                  <select
-                    value={config.model}
-                    onChange={(e) => setConfig(prev => ({ ...prev, model: e.target.value }))}
-                    className={`w-full px-3 py-2 rounded-lg border text-sm ${
-                      isDarkMode
-                        ? 'bg-neutral-700 border-neutral-600 text-white'
-                        : 'bg-white border-neutral-200 text-neutral-800'
-                    }`}
-                  >
-                    {ollamaModels.map(model => (
-                      <option key={model.name} value={model.name}>{model.name}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
-            </>
+            <LocalModelPicker
+              endpoint={config.ollamaEndpoint || ''}
+              model={config.model}
+              isDarkMode={isDarkMode}
+              onEndpointChange={ollamaEndpoint => setConfig(prev => ({ ...prev, ollamaEndpoint }))}
+              onModelChange={model => setConfig(prev => ({ ...prev, model }))}
+            />
           )}
         </div>
 
@@ -415,9 +340,10 @@ export const Settings: React.FC<SettingsProps> = ({ isDarkMode }) => {
           </div>
           <button
             onClick={handleSave}
-            className="px-4 py-2 bg-blue-500 text-white rounded-lg text-sm font-medium hover:bg-blue-600 transition-colors"
+            disabled={config.provider === 'ollama' && !config.model}
+            className="px-4 py-2 bg-blue-500 text-white rounded-lg text-sm font-medium hover:bg-blue-600 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            Save Settings
+            {config.provider === 'ollama' && config.model ? 'Use this model' : 'Save Settings'}
           </button>
         </div>
       </div>

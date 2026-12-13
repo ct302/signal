@@ -190,12 +190,25 @@ export interface ProviderConfig {
   model: string;
   baseUrl?: string;           // For cloud: defaults to OpenRouter
   ollamaEndpoint?: string;    // For local: defaults to localhost:11434
+  otherModel?: string;        // The model last used with the provider that isn't active
 }
 
 export interface OllamaModel {
   name: string;
-  modified_at: string;
-  size: number;
+  size: number;                // bytes on disk
+  details?: { parameter_size?: string };
+  capabilities?: string[];     // missing on older Ollama versions
+}
+
+/**
+ * ready:   connected, models listed
+ * blocked: running, but refusing requests from this website
+ * denied:  the browser isn't letting this website contact this computer
+ * offline: nothing answered
+ */
+export interface OllamaConnection {
+  status: 'ready' | 'blocked' | 'denied' | 'offline';
+  models: OllamaModel[];
 }
 
 // ============================================

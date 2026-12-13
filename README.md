@@ -99,9 +99,13 @@ Each mapping includes definitions, narrative context, and structural justificati
 
 Signal supports local models via [Ollama](https://ollama.ai):
 
-1. Install Ollama and pull a model: `ollama pull llama3`
-2. In Signal settings, switch to "Local (Ollama)" provider
-3. Select your model
+1. Install Ollama and pull a model, e.g. `ollama pull gemma4:12b`
+2. In Signal, open Settings (gear icon) and choose **This computer**
+3. Pick one of your installed models and press **Use this model**
+
+Ollama ignores websites it doesn't know. The first time you use the hosted app, Settings shows
+the one command that allows it (it sets `OLLAMA_ORIGINS` to the site's address). Use Chrome, Edge
+or Firefox on the same computer as Ollama. Local models can't search the web.
 
 ---
 
