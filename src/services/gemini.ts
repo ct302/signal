@@ -1,9 +1,9 @@
 import { STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims, statementsToCheck, applyFactCheck } from '../utils';
 import { stripMathSymbols } from '../utils/text';
 import { chatWithOllama } from './ollama';
-import { CORE_SCHEMA, ENRICHMENT_SCHEMA } from './lessonSchemas';
-import { AmbiguityResult, AnalogyBreak, QuizData, QuizDifficulty, ProviderConfig, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
+import { CORE_SCHEMA, ENRICHMENT_SCHEMA, BREAK_SCHEMA, verdictsSchema } from './lessonSchemas';
+import { AmbiguityResult, AnalogyBreak, FactCheck, QuizData, QuizDifficulty, ProviderConfig, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
 
 // ============================================
 // CIRCUIT BREAKER PATTERN
@@ -1211,8 +1211,62 @@ Return ONLY valid JSON.`;
 
 // The default free-tier model gets subtle facts wrong here and then approves its own
 // mistakes. This one is already on the proxy's allowed list (see api/chat.js).
-const BREAK_MODEL = 'google/gemini-3.1-flash-lite';
+const CHECKING_MODEL = 'google/gemini-3.1-flash-lite';
 const BREAK_ATTEMPTS = 2;
+
+/**
+ * FACT CHECK: A second call judges every technical statement in the lesson and rewrites
+ * the wrong ones. Runs after the lesson is on screen. Never throws: if the check
+ * fails, the lesson comes back unchanged and marked as unchecked.
+ */
+export const checkLessonFacts = async <T extends { technical_explanation: string; segments?: any[] }>(
+  topic: string,
+  complexity: number,
+  lesson: T
+): Promise<{ lesson: T; factCheck: FactCheck }> => {
+  const unchecked = { lesson, factCheck: { status: 'unavailable' as const, corrections: [] } };
+  const statements = statementsToCheck(lesson);
+  if (statements.length === 0) return unchecked;
+
+  const reader = complexity === 5
+    ? 'a 5-year-old, so simple comparisons are fine and fixes must use very simple words, with no formulas'
+    : complexity === 100
+      ? 'an expert who expects precision'
+      : 'a curious adult who is new to this topic, so leaving out detail is fine';
+
+  const prompt = `You are a strict fact-checker and an expert in "${topic}". Another writer produced the numbered statements below for a lesson. Assume some contain mistakes. The reader is ${reader}.
+
+STATEMENTS:
+${statements.map((statement, i) => `${i + 1}. ${statement}`).join('\n')}
+
+Judge each statement using your own knowledge of ${topic}, not the other statements. First give the reason: if the statement names or describes a technical term, start with what that term really means, then say whether the statement's wording agrees. Look hard for:
+- a term given the wrong meaning, or two related terms mixed up (for example, a size called a direction, or a cause called an effect)
+- a wrong formula, or a symbol described as something it is not
+- a claim that is too broad, or cause and effect the wrong way round
+
+Then give the verdict:
+- "true": correct at this reader's level. A simplification that leaves out detail is still "true", and so is a statement with no factual claim.
+- "false": wrong
+- "misleading": would leave the reader believing something wrong
+
+For "false" and "misleading", also give a "fix": the whole statement rewritten to be correct, changing as few words as possible. Keep its length, reading level and any $...$ formulas. Do not change style, and do not add new facts.
+
+Return ONLY this JSON, with exactly ${statements.length} entries in the same order as the statements:
+{"verdicts": [{"reason": "what the term really means, and whether the statement agrees, under 35 words", "verdict": "true" | "false" | "misleading", "fix": "only when not true"}]}`;
+
+  try {
+    const reply = safeJsonParse(await callApi(prompt, {
+      jsonMode: true,
+      schema: verdictsSchema(statements.length, 'misleading'),
+      isEnrichment: true,
+      freeTierModel: CHECKING_MODEL
+    }));
+    return applyFactCheck(lesson, statements, reply?.verdicts) || unchecked;
+  } catch (e) {
+    console.warn('Fact check failed (lesson still visible):', e);
+    return unchecked;
+  }
+};
 
 /**
  * BREAK: Find where the lesson's analogy stops being true, and turn it into a
@@ -1274,13 +1328,13 @@ RULES:
 - The claims must look alike in length, tone and confidence. Avoid giveaway words in the trap such as "consciously", "intelligently", "chooses", "simply" or "magically".
 - Plain English only: no LaTeX, formulas, symbols, asterisks or other formatting. Write "5 dollars", not "$5".`;
 
-  const ask = async (text: string) =>
-    safeJsonParse(await callApi(text, { jsonMode: true, isEnrichment: true, freeTierModel: BREAK_MODEL }));
+  const ask = async (text: string, schema: object) =>
+    safeJsonParse(await callApi(text, { jsonMode: true, schema, isEnrichment: true, freeTierModel: CHECKING_MODEL }));
 
   try {
     let feedback = '';
     for (let attempt = 0; attempt < BREAK_ATTEMPTS; attempt++) {
-      const draft = parseAnalogyBreak(await ask(prompt + feedback));
+      const draft = parseAnalogyBreak(await ask(prompt + feedback, BREAK_SCHEMA));
       if (!draft) continue;
 
       // Telling a learner they're wrong when they're right is worse than showing
@@ -1297,7 +1351,7 @@ For each statement, first look for a counterexample or an exception, then give a
 When the verdict is "depends", also give a "fix": the same statement, with only the few words changed that make it true. Keep its point, its example, its reading level and its length. No formulas or symbols.
 
 Return ONLY this JSON, with one entry per statement in the same order:
-{"verdicts": [{"reason": "under 20 words", "verdict": "true" | "false" | "depends", "fix": "only for depends"}]}`);
+{"verdicts": [{"reason": "under 20 words", "verdict": "true" | "false" | "depends", "fix": "only for depends"}]}`, verdictsSchema(statements.length, 'depends'));
 
       const verified = keepVerifiedClaims(draft, check?.verdicts);
       if (verified) return verified;

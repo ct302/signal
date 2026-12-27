@@ -2,6 +2,7 @@
 import { TextDecoder, TextEncoder } from 'util';
 import { canWriteText, chatWithOllama, connectToOllama, isCloudModel, isTooSmall, normalizeEndpoint, pickDefaultModel } from './ollama';
 import { generateAnalogyCore, isOnFreeTier } from './gemini';
+import { BREAK_SCHEMA, CORE_SCHEMA, ENRICHMENT_SCHEMA, verdictsSchema } from './lessonSchemas';
 
 (global as any).TextDecoder = TextDecoder;
 
@@ -85,6 +86,7 @@ describe('asking', () => {
     expect(await chatWithOllama('Hi', config, { onText: t => seen.push(t) })).toBe('Hello there');
     expect(seen).toEqual(['Hello ', 'Hello there']);
     expect(requests[0].body.options.num_ctx).toBeGreaterThanOrEqual(16384);
+    expect(requests[0].body.options.num_predict).toBe(8192);
     expect(requests[0].body.messages[0].content).toMatch(/cannot look anything up/);
   });
 
@@ -121,6 +123,18 @@ describe('asking', () => {
     expect(await second).toBe('cancelled');
     expect(signals[0].aborted).toBe(true);
   });
+});
+
+test('every list in a lesson has a maximum, so a model cannot write forever', () => {
+  const lists: any[] = [];
+  const collect = (node: any) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'array') lists.push(node);
+    Object.values(node).forEach(collect);
+  };
+  [CORE_SCHEMA, ENRICHMENT_SCHEMA, BREAK_SCHEMA, verdictsSchema(4, 'depends')].forEach(collect);
+  expect(lists.length).toBeGreaterThan(0);
+  lists.forEach(l => expect(l.maxItems).toBeGreaterThanOrEqual(Math.max(1, l.minItems)));
 });
 
 test('a lesson goes to Ollama with its format enforced, and never touches the free tier', async () => {

@@ -5,6 +5,8 @@ import { OllamaConnection, OllamaModel, ProviderConfig } from '../types';
 // of anything longer. Signal's largest prompt plus its reply is around 10k. Keep this
 // the same for every call: Ollama reloads the model whenever it changes.
 const CONTEXT_TOKENS = 16384;
+// Backstop for a model that won't stop writing. The same limit cloud replies get.
+const MAX_OUTPUT_TOKENS = 8192;
 const KEEP_LOADED = '15m'; // long enough to read a lesson without a slow reload
 
 const OFFLINE_RULES = `You are running offline and cannot look anything up. No web search results are provided, so ignore any instruction to use them. Only name real people, dates, scores and quotes you are certain about. When you are not certain, describe a typical situation without inventing names or numbers.`;
@@ -87,7 +89,7 @@ const post = (config: ProviderConfig, body: object, signal?: AbortSignal): Promi
     body: JSON.stringify({
       model: config.model,
       keep_alive: KEEP_LOADED,
-      options: { num_ctx: CONTEXT_TOKENS },
+      options: { num_ctx: CONTEXT_TOKENS, num_predict: MAX_OUTPUT_TOKENS },
       ...body
     }),
     signal

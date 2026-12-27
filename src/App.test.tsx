@@ -11,6 +11,7 @@ jest.mock('./services', () => ({
   generateAnalogyCore: jest.fn(),
   generateAnalogyEnrichment: jest.fn(),
   generateAnalogyBreak: jest.fn(),
+  checkLessonFacts: jest.fn(),
   generateSemanticColorMap: jest.fn(),
   askTutor: jest.fn()
 }));
@@ -54,6 +55,7 @@ beforeEach(async () => {
   }));
   mocked.generateSemanticColorMap.mockResolvedValue(null);
   mocked.generateAnalogyBreak.mockResolvedValue(null);
+  mocked.checkLessonFacts.mockImplementation(async (_topic, _level, lesson) => ({ lesson, factCheck: { status: 'checked', corrections: [] } }));
 
   render(<App />);
   const domainInput = screen.getByPlaceholderText(/e\.g\., NFL/);
@@ -252,4 +254,63 @@ test('a late break is saved with its own lesson and never shown on another', asy
   const saved = JSON.parse(localStorage.getItem('signalHistory') || '[]');
   expect(saved.map((item: any) => [item.topic, item.data.analogy_break?.reality]))
     .toEqual([['Beta', 'Beta reality'], ['Alpha', 'Alpha reality']]);
+});
+
+test('a corrected statement replaces the wrong one everywhere, and the change is shown', async () => {
+  let finishCheck: () => void = () => {};
+  mocked.checkLessonFacts.mockImplementation((_topic, _level, lesson) => new Promise(resolve => {
+    finishCheck = () => resolve({
+      lesson: { ...lesson, technical_explanation: 'Alpha fixed text.' },
+      factCheck: { status: 'checked', corrections: [{ before: 'Alpha technical text.', after: 'Alpha fixed text.', why: 'It was wrong' }] }
+    });
+  }));
+  await search('Alpha');
+  expect(document.body.textContent).toContain('Alpha technical'); // readable while it's being checked
+  expect(screen.getByText(/Checking the facts/)).toBeInTheDocument();
+  expect(mocked.generateAnalogyEnrichment).not.toHaveBeenCalled();
+
+  finishCheck();
+  await flush();
+  expect(screen.getByText(/flagged 1 statement/)).toBeInTheDocument();
+  expect(screen.getByText(/It was wrong/)).toBeInTheDocument();
+  const words = Array.from(document.querySelectorAll('[id^="word-"]')).map(el => el.textContent);
+  expect(words).toContain('fixed');
+  expect(words).not.toContain('technical');
+  // The other views and the trap question build on the corrected text
+  expect(mocked.generateAnalogyEnrichment.mock.calls[0][3].technical_explanation).toBe('Alpha fixed text.');
+  expect(mocked.generateAnalogyBreak.mock.calls[0][3].technical_explanation).toBe('Alpha fixed text.');
+
+  finishEnrichment.Alpha();
+  await flush();
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  const [saved] = JSON.parse(localStorage.getItem('signalHistory') || '[]');
+  expect(saved.data.technical_explanation).toBe('Alpha fixed text.');
+  expect(saved.data.fact_check.corrections).toHaveLength(1);
+});
+
+test('a check that fails is admitted, and the lesson carries on', async () => {
+  mocked.checkLessonFacts.mockImplementation(async (_topic, _level, lesson) => ({ lesson, factCheck: { status: 'unavailable', corrections: [] } }));
+  await search('Alpha');
+  expect(screen.getByText(/fact check didn't finish/)).toBeInTheDocument();
+  expect(document.body.textContent).toContain('Alpha technical');
+});
+
+test('filler words are never emphasized, even when the model lists them in a phrase', async () => {
+  mocked.generateAnalogyCore.mockImplementation(async topic => ({
+    ...core(topic),
+    technical_explanation: 'It is a matrix in a grid.',
+    attention_map: { tech: [{ word: 'a matrix', weight: 1 }, { word: 'in a grid', weight: 1 }], analogy: [] }
+  }) as any);
+  await search('Alpha');
+  const bold = Array.from(document.querySelectorAll<HTMLElement>('[id^="word-"]')).filter(el => el.style.fontWeight === '700').map(el => el.textContent);
+  expect(bold).toEqual(['matrix', 'grid.']);
+});
+
+test('the lesson opens with a few controls and keeps the rest under More', async () => {
+  await search('Alpha');
+  expect(screen.getByText('Quiz')).toBeInTheDocument();
+  expect(screen.queryByText('Graph')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText('More'));
+  expect(screen.getByText('Graph')).toBeInTheDocument();
+  expect(screen.getAllByText('Quiz')).toHaveLength(1);
 });

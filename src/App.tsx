@@ -42,7 +42,8 @@ import {
   Moon,
   Search,
   Mic,
-  MicOff
+  MicOff,
+  TriangleAlert
 } from 'lucide-react';
 
 // Types
@@ -57,6 +58,7 @@ import {
   Position,
   ContextData,
   AnalogyBreak,
+  FactCheck,
   CondensedData,
   TutorHistoryEntry,
   TutorResponse,
@@ -89,7 +91,7 @@ import {
 } from './constants';
 
 // Utils
-import { cleanText, cleanProseArtifacts, fixUnicode, wrapBareLatex, sanitizeLatex, convertUnicodeToLatex, findContext, stripMathSymbols, ApiError, unescapeControlSequences, readPartialField, stemWord, ensureFormulaDelimiters, fuzzyScore } from './utils';
+import { cleanText, cleanProseArtifacts, fixUnicode, wrapBareLatex, sanitizeLatex, convertUnicodeToLatex, findContext, stripMathSymbols, ApiError, unescapeControlSequences, readPartialField, stemWord, ensureFormulaDelimiters, fuzzyScore, isFillerWord, isWordInTerm } from './utils';
 
 // Hooks
 import { useMobile, useKatex, useDrag, useHistory, useSpeechRecognition, useBottomSheetDrag } from './hooks';
@@ -115,6 +117,7 @@ import {
   isCloudModel,
   generateSemanticColorMap,
   generateAnalogyBreak,
+  checkLessonFacts,
 } from './services';
 
 // Components
@@ -124,6 +127,7 @@ import {
   HistoryPanel,
   ContextCard,
   AnalogyBreakCard,
+  FactCheckNote,
   DisambiguationModal,
   QuizModal,
   SynthesisModal,
@@ -158,6 +162,34 @@ const cleanTechnicalExplanation = (text: string, complexity: number): string => 
 
 const cleanAnalogyExplanation = (text: string): string =>
   cleanProseArtifacts(unescapeControlSequences(stripMathSymbols(cleanText(fixUnicode(text)))));
+
+const cleanSegments = (segments: any[], complexity: number): Segment[] => {
+  return segments.map((s: any) => ({
+    // Tech text: ELI5 strips ALL math symbols; normal mode fixes common prose-context issues
+    tech: complexity === 5
+      ? stripMathSymbols(cleanText(fixUnicode(s.tech || s.technical || "")))
+      : cleanText(fixUnicode(s.tech || s.technical || ""))
+          // Fix ∈ when used as prose "in" — unconditional (bare Unicode ∈ should never appear in prose)
+          .replace(/\s*∈\s*/g, ' in ')
+          // Fix △/▲ triangle symbols to word "triangle" in prose context
+          .replace(/[△▲▵⊿]\s*[\/∕]?\s*/g, 'triangle ')
+          // Fix /ust → just, /ot → not, etc. - slash replacing first letter from LaTeX artifacts
+          .replace(/(?<=\s|^)\/ust\b/gi, 'just')
+          .replace(/(?<=\s|^)\/ot\b/gi, 'not')
+          // Fix stray "/" between words that should be "not"
+          .replace(/\s+[\/∕]\s+(?=[a-z])/gi, ' not ')
+          .replace(/\s+[\/∕]\s*(?=just|only|merely|simply)\b/gi, ' not ')
+          // Generic: slash immediately before a word = LaTeX artifact (e.g., "/obvious" → "obvious")
+          .replace(/(?<=\s|^)\/(?=[a-z]{2,})/gi, ''),
+    // Strip math symbols from analogy/narrative at load time to ensure pure prose in ALL display paths
+    analogy: stripMathSymbols(cleanText(fixUnicode(s.analogy || s.nfl || ""))),
+    narrative: stripMathSymbols(cleanText(fixUnicode(s.narrative || ""))),
+    // 3 memorable one-liner intuitions for the Intuition Mode modal
+    intuitions: Array.isArray(s.intuitions)
+      ? s.intuitions.map((i: string) => cleanText(i || "")).filter((i: string) => i.length > 0)
+      : s.tattoo ? [cleanText(s.tattoo)] : [] // Backwards compatibility with old tattoo field
+  }));
+};
 
 // How often the live preview redraws while text is streaming in
 const PREVIEW_INTERVAL_MS = 80;
@@ -373,6 +405,9 @@ export default function App() {
   const [contextData, setContextData] = useState<ContextData | null>(null);
   const [condensedData, setCondensedData] = useState<CondensedData | null>(null);
   const [analogyBreak, setAnalogyBreak] = useState<AnalogyBreak | null>(null);
+  const [factCheck, setFactCheck] = useState<FactCheck | null>(null);
+  const [isFactChecking, setIsFactChecking] = useState(false);
+  const analogyBreakRef = useRef<HTMLDivElement>(null);
   const [isBreakLoading, setIsBreakLoading] = useState(false);
   const [synthesisOneLiner, setSynthesisOneLiner] = useState("");
   const [synthesisSummary, setSynthesisSummary] = useState("");
@@ -916,31 +951,7 @@ export default function App() {
     const segmentsArray = findContext(data, ["segments"]);
 
     if (segmentsArray && Array.isArray(segmentsArray)) {
-      setSegments(segmentsArray.map((s: any) => ({
-        // Tech text: ELI5 strips ALL math symbols; normal mode fixes common prose-context issues
-        tech: complexity === 5
-          ? stripMathSymbols(cleanText(fixUnicode(s.tech || s.technical || "")))
-          : cleanText(fixUnicode(s.tech || s.technical || ""))
-              // Fix ∈ when used as prose "in" — unconditional (bare Unicode ∈ should never appear in prose)
-              .replace(/\s*∈\s*/g, ' in ')
-              // Fix △/▲ triangle symbols to word "triangle" in prose context
-              .replace(/[△▲▵⊿]\s*[\/∕]?\s*/g, 'triangle ')
-              // Fix /ust → just, /ot → not, etc. - slash replacing first letter from LaTeX artifacts
-              .replace(/(?<=\s|^)\/ust\b/gi, 'just')
-              .replace(/(?<=\s|^)\/ot\b/gi, 'not')
-              // Fix stray "/" between words that should be "not"
-              .replace(/\s+[\/∕]\s+(?=[a-z])/gi, ' not ')
-              .replace(/\s+[\/∕]\s*(?=just|only|merely|simply)\b/gi, ' not ')
-              // Generic: slash immediately before a word = LaTeX artifact (e.g., "/obvious" → "obvious")
-              .replace(/(?<=\s|^)\/(?=[a-z]{2,})/gi, ''),
-        // Strip math symbols from analogy/narrative at load time to ensure pure prose in ALL display paths
-        analogy: stripMathSymbols(cleanText(fixUnicode(s.analogy || s.nfl || ""))),
-        narrative: stripMathSymbols(cleanText(fixUnicode(s.narrative || ""))),
-        // 3 memorable one-liner intuitions for the Intuition Mode modal
-        intuitions: Array.isArray(s.intuitions)
-          ? s.intuitions.map((i: string) => cleanText(i || "")).filter((i: string) => i.length > 0)
-          : s.tattoo ? [cleanText(s.tattoo)] : [] // Backwards compatibility with old tattoo field
-      })));
+      setSegments(cleanSegments(segmentsArray, complexity));
     }
 
     // Store full explanations (250+ words each) - these are the main content
@@ -1028,6 +1039,8 @@ export default function App() {
     setCondensedData(null);
     setAnalogyBreak(null);
     setIsBreakLoading(false);
+    setFactCheck(null);
+    setIsFactChecking(false);
     setSymbolGuide([]);
     setSemanticColorMap(null); // its ids refer to the previous concept map
 
@@ -1177,6 +1190,7 @@ export default function App() {
     loadCoreContent(data, topicName, 50);
     loadEnrichmentContent(data, topicName);
     setAnalogyBreak(data.analogy_break || null); // lessons saved before this existed don't have one
+    setFactCheck(data.fact_check || null);
   };
 
   // Handlers
@@ -1250,13 +1264,31 @@ export default function App() {
     }
   };
 
-  // Background phase of a search: load the secondary views, save to history, then
+  // Background phase of a search: check the facts, load the secondary views, save to history, then
   // fetch the colour map. If the user has moved on by the time results arrive,
   // the finished lesson is still saved but nothing on screen is touched.
-  const loadEnrichmentInBackground = async (searchId: number, coreResult: any, topicName: string, complexity: number) => {
+  const loadEnrichmentInBackground = async (searchId: number, draft: any, topicName: string, complexity: number) => {
     const isCurrent = () => searchIdRef.current === searchId;
-    const techText = findContext(coreResult, ["technical_explanation", "technicalExplanation", "original", "technical"]) || '';
-    const analText = findContext(coreResult, ["analogy_explanation", "analogyExplanation", "analogy"]) || '';
+    const analText = findContext(draft, ["analogy_explanation", "analogyExplanation", "analogy"]) || '';
+
+    // Check the facts first, so nothing below is built on a wrong statement
+    setIsEnrichmentLoading(true);
+    setIsBreakLoading(true);
+    setIsFactChecking(true);
+    const { lesson, factCheck: checkResult } = await checkLessonFacts(topicName, complexity, {
+      ...draft,
+      technical_explanation: findContext(draft, ["technical_explanation", "technicalExplanation", "original", "technical"]) || ''
+    });
+    const coreResult = { ...lesson, fact_check: checkResult };
+    const techText = lesson.technical_explanation;
+    if (isCurrent()) {
+      if (checkResult.corrections.length > 0) {
+        setTechnicalExplanation(cleanTechnicalExplanation(techText, complexity));
+        if (Array.isArray(lesson.segments)) setSegments(cleanSegments(lesson.segments, complexity));
+      }
+      setFactCheck(checkResult);
+      setIsFactChecking(false);
+    }
 
     const enrichmentRequest = generateAnalogyEnrichment(topicName, analogyDomain, complexity, {
       technical_explanation: techText,
@@ -1267,7 +1299,6 @@ export default function App() {
     });
 
     // Neither waits for the other. Enrichment goes first because a local model takes them in turn
-    setIsBreakLoading(true);
     const breakRequest = generateAnalogyBreak(topicName, analogyDomain, complexity, {
       technical_explanation: techText,
       analogy_explanation: analText
@@ -1279,7 +1310,6 @@ export default function App() {
       return result;
     });
 
-    setIsEnrichmentLoading(true);
     try {
       const enrichmentResult: any = await enrichmentRequest;
 
@@ -1330,6 +1360,8 @@ export default function App() {
     setCondensedData(null);
     setAnalogyBreak(null);
     setIsBreakLoading(false);
+    setFactCheck(null);
+    setIsFactChecking(false);
 
     const controller = new AbortController();
     let lastPreviewAt = 0;
@@ -1587,6 +1619,8 @@ export default function App() {
   // EntityId: from entityLookup (attention phrases + proper nouns) — used as color fallback when no conceptId
   const getWordAttention = (word: string, map: ConceptMapItem[], impMap: ImportanceMapItem[], isAnalogy: boolean): { weight: number; conceptId: number | undefined; entityId: number | undefined } => {
     const cleanedWord = stripWordPunctuation(cleanText(word).toLowerCase());
+    // The model often lists phrases such as "a matrix", which must not make every "a" stand out
+    if (isFillerWord(cleanedWord)) return { weight: 0.1, conceptId: undefined, entityId: undefined };
     const stemmedWord = stemWord(cleanedWord);
 
     // === WEIGHT (from attention data — controls bold/opacity/size) ===
@@ -1605,11 +1639,7 @@ export default function App() {
     // Priority 2: Direct attention map scan (single words)
     if (weight === undefined && attentionMap) {
       const attentionList = isAnalogy ? attentionMap.analogy : attentionMap.tech;
-      const attentionEntry = attentionList.find(item =>
-        item.word === cleanedWord ||
-        item.word.includes(cleanedWord) ||
-        cleanedWord.includes(item.word)
-      );
+      const attentionEntry = attentionList.find(item => isWordInTerm(cleanedWord, item.word));
       if (attentionEntry) {
         weight = attentionEntry.weight;
       }
@@ -1617,20 +1647,17 @@ export default function App() {
 
     // Priority 3: Heuristic fallbacks
     if (weight === undefined) {
-      if (STOP_WORDS.has(cleanedWord) || cleanedWord.length < 3) {
+      if (cleanedWord.length < 3) {
         weight = 0.1;
       } else {
         const terms = isAnalogy
           ? map.map(c => cleanText(c.analogy_term).toLowerCase())
           : map.map(c => cleanText(c.tech_term).toLowerCase());
 
-        if (terms.some(t => t.includes(cleanedWord) || cleanedWord.includes(t))) {
+        if (terms.some(t => isWordInTerm(cleanedWord, t))) {
           weight = 1.0;
         } else {
-          const importanceEntry = impMap.find(m =>
-            cleanText(m.term).toLowerCase().includes(cleanedWord) ||
-            cleanedWord.includes(cleanText(m.term).toLowerCase())
-          );
+          const importanceEntry = impMap.find(m => isWordInTerm(cleanedWord, cleanText(m.term).toLowerCase()));
           if (importanceEntry) {
             weight = importanceEntry.importance;
           } else if (cleanedWord.length > 6) {
@@ -2593,6 +2620,8 @@ export default function App() {
     setCondensedData(null);
     setAnalogyBreak(null);
     setIsBreakLoading(false);
+    setFactCheck(null);
+    setIsFactChecking(false);
   };
 
   // Check if morph should be locked (definition popup open OR user is selecting text)
@@ -2710,6 +2739,8 @@ export default function App() {
     setCondensedData(null);
     setAnalogyBreak(null);
     setIsBreakLoading(false);
+    setFactCheck(null);
+    setIsFactChecking(false);
     setSynthesisOneLiner("");
     setSynthesisSummary("");
     setSynthesisDeep("");
@@ -3240,8 +3271,7 @@ export default function App() {
     }
 
     if (mode === 'opacity') {
-      style.opacity = isImportant ? 1 : 0.15;
-      style.filter = isImportant ? 'none' : 'blur(0.5px)';
+      style.opacity = isImportant ? 1 : 0.75; // quieter, but still comfortable to read
       style.fontWeight = isImportant ? 700 : 400;
     }
     if (mode === 'size') {
@@ -3851,269 +3881,74 @@ export default function App() {
                           ))}
                         </div>
                       )}
-                      {/* Mobile: "More" toggle — only on mobile when content has loaded */}
-                      {isMobile && hasStarted && (
+                      {/* Ask */}
+                      {hasStarted && (
+                        <button
+                          onClick={() => setShowFollowUp(!showFollowUp)}
+                          disabled={isLoading}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
+                            isLoading ? 'opacity-50 cursor-not-allowed' : ''
+                          } ${
+                            showFollowUp
+                              ? (isDarkMode ? 'bg-blue-900/50 text-blue-300 ring-2 ring-blue-500/50 shadow-lg shadow-blue-500/20' : 'bg-blue-100 text-blue-700 ring-2 ring-blue-400/50 shadow-lg shadow-blue-500/20')
+                              : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
+                          }`}
+                          title="Ask a Follow-up Question"
+                        >
+                          <MessageCircle size={14} />
+                          <span className="hidden sm:inline">Ask</span>
+                        </button>
+                      )}
+                      {/* Quiz */}
+                      {hasStarted && (
+                        <button
+                          onClick={() => fetchQuiz(false)}
+                          disabled={isQuizLoading || isLoading}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
+                            isQuizLoading || isLoading ? 'opacity-50 cursor-not-allowed' : ''
+                          } ${isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600'}`}
+                          title="Quick Quiz"
+                        >
+                          {isQuizLoading ? <Loader2 className="animate-spin" size={14} /> : <Trophy size={14} />}
+                          <span className="hidden sm:inline">Quiz</span>
+                        </button>
+                      )}
+                      {/* Spot the trap — jumps to the question under the lesson */}
+                      {!isStudyGuideMode && (analogyBreak || isBreakLoading) && (
+                        <button
+                          onClick={() => analogyBreakRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+                          disabled={!analogyBreak}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all disabled:opacity-60 ${
+                            isDarkMode ? 'bg-amber-900/50 text-amber-300' : 'bg-amber-100 text-amber-800'
+                          }`}
+                          title={analogyBreak ? 'Find where this analogy misleads' : 'Working out where this analogy misleads...'}
+                        >
+                          {analogyBreak ? <TriangleAlert size={14} /> : <Loader2 className="animate-spin" size={14} />}
+                          <span>Spot the trap</span>
+                        </button>
+                      )}
+                      {/* Everything else lives behind one button, so a new lesson isn't a wall of controls */}
+                      {hasStarted && (
                         <button
                           onClick={() => setShowMoreTools(!showMoreTools)}
-                          className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium transition-all ${
+                          aria-expanded={showMoreTools}
+                          className={`flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                             showMoreTools
                               ? (isDarkMode ? 'bg-neutral-600 text-white' : 'bg-neutral-300 text-neutral-800')
-                              : (isDarkMode ? 'bg-neutral-700 text-neutral-400' : 'bg-neutral-200 text-neutral-500')
+                              : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
                           }`}
                           title="More tools"
                         >
+                          <span>More</span>
                           <ChevronDown size={14} className={`transition-transform ${showMoreTools ? 'rotate-180' : ''}`} />
                         </button>
                       )}
-                      {/* Desktop: show ALL remaining buttons inline (no change from before) */}
-                      {/* Mobile: these go into collapsible section below */}
-                      {!isMobile && (
-                        <>
-                          {/* Bullet Point Mode */}
-                          {hasStarted && (viewMode === 'tech' || viewMode === 'morph') && (
-                            <button
-                              onClick={() => {
-                                if (isStudyGuideMode) setIsStudyGuideMode(false);
-                                if (!isBulletMode) {
-                                  setIsNarrativeMode(false);
-                                  if (isFirstPrinciplesMode) {
-                                    setShowCondensedView(false);
-                                    setIsFirstPrinciplesMode(false);
-                                  }
-                                  if (viewMode === 'morph') {
-                                    setViewMode('tech');
-                                  }
-                                }
-                                setIsBulletMode(!isBulletMode);
-                              }}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isBulletMode
-                                  ? (isDarkMode ? 'bg-orange-900/50 text-orange-300 ring-2 ring-orange-500/50 shadow-lg shadow-orange-500/20' : 'bg-orange-100 text-orange-700 ring-2 ring-orange-400/50 shadow-lg shadow-orange-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="Bullet Point Mode"
-                            >
-                              <List size={14} className={isBulletMode ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">Bullets</span>
-                            </button>
-                          )}
-                          {/* First Principles Mode */}
-                          {hasStarted && (viewMode === 'tech' || viewMode === 'morph') && condensedData && (
-                            <button
-                              onClick={toggleFirstPrinciplesMode}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isFirstPrinciplesMode
-                                  ? (isDarkMode ? 'bg-cyan-900/50 text-cyan-300 ring-2 ring-cyan-500/50 shadow-lg shadow-cyan-500/20' : 'bg-cyan-100 text-cyan-700 ring-2 ring-cyan-400/50 shadow-lg shadow-cyan-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="First Principles Mode"
-                            >
-                              <Zap size={14} className={isFirstPrinciplesMode ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">Essence</span>
-                            </button>
-                          )}
-                          {/* Constellation Mode */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => { if (isStudyGuideMode) setIsStudyGuideMode(false); setIsConstellationMode(!isConstellationMode); }}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isConstellationMode
-                                  ? (isDarkMode ? 'bg-purple-900/50 text-purple-300 ring-2 ring-purple-500/50 shadow-lg shadow-purple-500/20' : 'bg-purple-100 text-purple-700 ring-2 ring-purple-400/50 shadow-lg shadow-purple-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="Constellation Mode (G)"
-                            >
-                              <Network size={14} className={isConstellationMode ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">Graph</span>
-                            </button>
-                          )}
-                          {/* Dual Pane Mode */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => { if (isStudyGuideMode) setIsStudyGuideMode(false); setIsDualPaneMode(!isDualPaneMode); }}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isDualPaneMode
-                                  ? (isDarkMode ? 'bg-cyan-900/50 text-cyan-300 ring-2 ring-cyan-500/50 shadow-lg shadow-cyan-500/20' : 'bg-cyan-100 text-cyan-700 ring-2 ring-cyan-400/50 shadow-lg shadow-cyan-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="Dual Pane Isomorphic View (P)"
-                            >
-                              <Columns size={14} className={isDualPaneMode ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">Dual</span>
-                            </button>
-                          )}
-                          {/* Mastery Mode */}
-                          {hasStarted && conceptMap.length > 0 && (
-                            <button
-                              onClick={() => { if (isStudyGuideMode) setIsStudyGuideMode(false); setIsMasteryMode(true); }}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isMasteryMode
-                                  ? (isDarkMode ? 'bg-green-900/50 text-green-300 ring-2 ring-green-500/50 shadow-lg shadow-green-500/20' : 'bg-green-100 text-green-700 ring-2 ring-green-400/50 shadow-lg shadow-green-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="Test My Understanding (U)"
-                            >
-                              <GraduationCap size={14} className={isMasteryMode ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">Mastery</span>
-                            </button>
-                          )}
-                          {/* Study Guide */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => setIsStudyGuideMode(!isStudyGuideMode)}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isStudyGuideMode
-                                  ? (isDarkMode ? 'bg-teal-900/50 text-teal-300 ring-2 ring-teal-500/50 shadow-lg shadow-teal-500/20' : 'bg-teal-100 text-teal-700 ring-2 ring-teal-400/50 shadow-lg shadow-teal-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="Generate Study Guide (Y)"
-                            >
-                              <BookOpen size={14} className={isStudyGuideMode ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">Guide</span>
-                            </button>
-                          )}
-                          {/* Intuition */}
-                          {hasStarted && segments.length > 0 && segments[0].intuitions && segments[0].intuitions.length > 0 && (
-                            <button
-                              onClick={() => setShowIntuitionModal(true)}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                showIntuitionModal
-                                  ? (isDarkMode ? 'bg-yellow-900/50 text-yellow-300 ring-2 ring-yellow-500/50 shadow-lg shadow-yellow-500/20' : 'bg-yellow-100 text-yellow-700 ring-2 ring-yellow-400/50 shadow-lg shadow-yellow-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="View Core Intuitions"
-                            >
-                              <Lightbulb size={14} className={showIntuitionModal ? 'animate-pulse text-yellow-400' : 'text-yellow-500'} />
-                              <span className="hidden sm:inline">Intuition</span>
-                            </button>
-                          )}
-                          {/* Reroll */}
-                          {hasStarted && lastSubmittedTopic && (
-                            <button
-                              onClick={() => {
-                                setMasterySessionCache(null);
-                                setIsMasteryMode(false);
-                                setStudyGuideCache(null);
-                                setIsStudyGuideMode(false);
-                                fetchAnalogy(lastSubmittedTopic);
-                              }}
-                              disabled={isRegenerating || isLoading}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isDarkMode ? 'bg-neutral-700 text-neutral-300 hover:bg-orange-900/50 hover:text-orange-300' : 'bg-neutral-200 text-neutral-600 hover:bg-orange-100 hover:text-orange-700'
-                              } ${isRegenerating || isLoading ? 'opacity-50 cursor-not-allowed' : ''}`}
-                              title="Regenerate description and reset mastery progress"
-                            >
-                              <Dices size={14} className={isRegenerating ? 'animate-spin' : ''} />
-                              <span className="hidden sm:inline">Reroll</span>
-                            </button>
-                          )}
-                          {/* Ask */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => setShowFollowUp(!showFollowUp)}
-                              disabled={isLoading}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isLoading ? 'opacity-50 cursor-not-allowed' : ''
-                              } ${
-                                showFollowUp
-                                  ? (isDarkMode ? 'bg-blue-900/50 text-blue-300 ring-2 ring-blue-500/50 shadow-lg shadow-blue-500/20' : 'bg-blue-100 text-blue-700 ring-2 ring-blue-400/50 shadow-lg shadow-blue-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title="Ask a Follow-up Question"
-                            >
-                              <MessageCircle size={14} />
-                              <span className="hidden sm:inline">Ask</span>
-                            </button>
-                          )}
-                          {/* Quiz */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => fetchQuiz(false)}
-                              disabled={isQuizLoading || isLoading}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                isQuizLoading || isLoading ? 'opacity-50 cursor-not-allowed' : ''
-                              } ${isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600'}`}
-                              title="Quick Quiz"
-                            >
-                              {isQuizLoading ? <Loader2 className="animate-spin" size={14} /> : <Trophy size={14} />}
-                              <span className="hidden sm:inline">Quiz</span>
-                            </button>
-                          )}
-                          {/* Synthesis — always visible once content loads; shows spinner while enrichment pending */}
-                          {hasStarted && segments.length > 0 && (
-                            <button
-                              onClick={() => synthesisSummary ? setShowSynthesis(!showSynthesis) : null}
-                              disabled={!synthesisSummary && !isEnrichmentLoading}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                !synthesisSummary
-                                  ? (isDarkMode ? 'bg-neutral-700/50 text-neutral-500' : 'bg-neutral-100 text-neutral-400')
-                                  : showSynthesis
-                                    ? (isDarkMode ? 'bg-purple-900/50 text-purple-300 ring-2 ring-purple-500/50 shadow-lg shadow-purple-500/20' : 'bg-purple-100 text-purple-700 ring-2 ring-purple-400/50 shadow-lg shadow-purple-500/20')
-                                    : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title={synthesisSummary ? "View Synthesis Summary" : isEnrichmentLoading ? "Synthesis loading..." : "Synthesis unavailable"}
-                            >
-                              {isEnrichmentLoading && !synthesisSummary ? <Loader2 className="animate-spin" size={14} /> : <BrainCircuit size={14} />}
-                              <span className="hidden sm:inline">Synthesis</span>
-                            </button>
-                          )}
-                          {/* Mastery History */}
-                          {masteryHistory.length > 0 && (
-                            <button
-                              onClick={() => setShowMasteryHistory(true)}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                showMasteryHistory
-                                  ? (isDarkMode ? 'bg-yellow-900/50 text-yellow-300 ring-2 ring-yellow-500/50 shadow-lg shadow-yellow-500/20' : 'bg-yellow-100 text-yellow-700 ring-2 ring-yellow-400/50 shadow-lg shadow-yellow-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title={`${masteryHistory.length} Mastered Topics`}
-                            >
-                              <Medal size={14} className={showMasteryHistory ? 'animate-pulse text-yellow-500' : 'text-yellow-500'} />
-                              <span className="hidden sm:inline">{masteryHistory.length}</span>
-                            </button>
-                          )}
-                          {/* Text Scale */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => {
-                                const scales: (1 | 1.25 | 1.5 | 2)[] = [1, 1.25, 1.5, 2];
-                                const currentIndex = scales.indexOf(textScale);
-                                setTextScale(scales[(currentIndex + 1) % scales.length]);
-                              }}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                textScale > 1
-                                  ? (isDarkMode ? 'bg-violet-900/50 text-violet-300 ring-2 ring-violet-500/50 shadow-lg shadow-violet-500/20' : 'bg-violet-100 text-violet-700 ring-2 ring-violet-400/50 shadow-lg shadow-violet-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title={`Text Size: ${textScale === 1 ? 'Normal' : textScale === 1.25 ? 'Large' : textScale === 1.5 ? 'X-Large' : 'Fill'} (X)`}
-                            >
-                              <Type size={14} className={textScale > 1 ? 'animate-pulse' : ''} />
-                              <span className="hidden sm:inline">{textScale === 1 ? '1x' : textScale === 1.25 ? '1.25x' : textScale === 1.5 ? '1.5x' : '2x'}</span>
-                            </button>
-                          )}
-                          {/* Font Preset */}
-                          {hasStarted && (
-                            <button
-                              onClick={() => setShowFontPicker(!showFontPicker)}
-                              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                                showFontPicker
-                                  ? (isDarkMode ? 'bg-indigo-900/50 text-indigo-300 ring-2 ring-indigo-500/50 shadow-lg shadow-indigo-500/20' : 'bg-indigo-100 text-indigo-700 ring-2 ring-indigo-400/50 shadow-lg shadow-indigo-500/20')
-                                  : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                              }`}
-                              title={`Reading Font: ${fontPreset.name}`}
-                            >
-                              <span className="text-sm font-serif">Aa</span>
-                              <span className="hidden sm:inline">{fontPreset.emoji}</span>
-                            </button>
-                          )}
-                          {/* Regenerating indicator */}
-                          {isRegenerating && (
-                            <span className={`flex items-center gap-1 text-xs px-2 py-0.5 rounded-full ${isDarkMode ? 'bg-blue-900/50 text-blue-300' : 'bg-blue-100 text-blue-700'}`}>
-                              <Loader2 size={12} className="animate-spin" />
-                              Regenerating...
-                            </span>
-                          )}
-                        </>
+                      {/* Regenerating indicator */}
+                      {isRegenerating && (
+                        <span className={`flex items-center gap-1 text-xs px-2 py-0.5 rounded-full ${isDarkMode ? 'bg-blue-900/50 text-blue-300' : 'bg-blue-100 text-blue-700'}`}>
+                          <Loader2 size={12} className="animate-spin" />
+                          Regenerating...
+                        </span>
                       )}
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
@@ -4138,15 +3973,14 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Mobile: Collapsible secondary toolbar */}
-                  {isMobile && hasStarted && (
-                    <div
-                      className={`overflow-hidden transition-all duration-200 ease-in-out ${showMoreTools ? 'max-h-96 mt-2' : 'max-h-0'}`}
-                    >
+                  {/* Secondary tools */}
+                  {showMoreTools && hasStarted && (
+                    <div className="mt-2">
                       <div className={`flex items-center flex-wrap gap-x-2 gap-y-1.5 pt-2 border-t ${isDarkMode ? 'border-neutral-700' : 'border-neutral-200'}`}>
                         {/* Bullets */}
                         {(viewMode === 'tech' || viewMode === 'morph') && (
                           <button
+                            title="Bullet Point Mode"
                             onClick={() => {
                               if (isStudyGuideMode) setIsStudyGuideMode(false);
                               if (!isBulletMode) {
@@ -4174,6 +4008,7 @@ export default function App() {
                         {/* Essence */}
                         {(viewMode === 'tech' || viewMode === 'morph') && condensedData && (
                           <button
+                            title="First Principles Mode"
                             onClick={toggleFirstPrinciplesMode}
                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                               isFirstPrinciplesMode
@@ -4187,6 +4022,7 @@ export default function App() {
                         )}
                         {/* Graph */}
                         <button
+                          title="Constellation Mode (G)"
                           onClick={() => { if (isStudyGuideMode) setIsStudyGuideMode(false); setIsConstellationMode(!isConstellationMode); }}
                           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                             isConstellationMode
@@ -4199,6 +4035,7 @@ export default function App() {
                         </button>
                         {/* Dual */}
                         <button
+                          title="Dual Pane Isomorphic View (P)"
                           onClick={() => { if (isStudyGuideMode) setIsStudyGuideMode(false); setIsDualPaneMode(!isDualPaneMode); }}
                           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                             isDualPaneMode
@@ -4212,6 +4049,7 @@ export default function App() {
                         {/* Mastery */}
                         {conceptMap.length > 0 && (
                           <button
+                            title="Test My Understanding (U)"
                             onClick={() => { if (isStudyGuideMode) setIsStudyGuideMode(false); setIsMasteryMode(true); }}
                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                               isMasteryMode
@@ -4225,6 +4063,7 @@ export default function App() {
                         )}
                         {/* Guide */}
                         <button
+                          title="Generate Study Guide (Y)"
                           onClick={() => setIsStudyGuideMode(!isStudyGuideMode)}
                           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                             isStudyGuideMode
@@ -4238,6 +4077,7 @@ export default function App() {
                         {/* Intuition */}
                         {segments.length > 0 && segments[0].intuitions && segments[0].intuitions.length > 0 && (
                           <button
+                            title="View Core Intuitions"
                             onClick={() => setShowIntuitionModal(true)}
                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                               showIntuitionModal
@@ -4252,6 +4092,7 @@ export default function App() {
                         {/* Reroll */}
                         {lastSubmittedTopic && (
                           <button
+                            title="Regenerate description and reset mastery progress"
                             onClick={() => {
                               setMasterySessionCache(null);
                               setIsMasteryMode(false);
@@ -4268,37 +4109,10 @@ export default function App() {
                             <span>Reroll</span>
                           </button>
                         )}
-                        {/* Ask */}
-                        <button
-                          onClick={() => setShowFollowUp(!showFollowUp)}
-                          disabled={isLoading}
-                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                            isLoading ? 'opacity-50 cursor-not-allowed' : ''
-                          } ${
-                            showFollowUp
-                              ? (isDarkMode ? 'bg-blue-900/50 text-blue-300 ring-2 ring-blue-500/50' : 'bg-blue-100 text-blue-700 ring-2 ring-blue-400/50')
-                              : (isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600')
-                          }`}
-                        >
-                          <MessageCircle size={14} />
-                          <span>Ask</span>
-                        </button>
-                        {/* Quiz */}
-                        {(
-                          <button
-                            onClick={() => fetchQuiz(false)}
-                            disabled={isQuizLoading || isLoading}
-                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                              isQuizLoading || isLoading ? 'opacity-50 cursor-not-allowed' : ''
-                            } ${isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600'}`}
-                          >
-                            {isQuizLoading ? <Loader2 className="animate-spin" size={14} /> : <Trophy size={14} />}
-                            <span>Quiz</span>
-                          </button>
-                        )}
                         {/* Synthesis — always visible once content loads */}
                         {hasStarted && segments.length > 0 && (
                           <button
+                            title={synthesisSummary ? "View Synthesis Summary" : isEnrichmentLoading ? "Synthesis loading..." : "Synthesis unavailable"}
                             onClick={() => synthesisSummary ? setShowSynthesis(!showSynthesis) : null}
                             disabled={!synthesisSummary && !isEnrichmentLoading}
                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
@@ -4316,6 +4130,7 @@ export default function App() {
                         {/* Mastery History */}
                         {masteryHistory.length > 0 && (
                           <button
+                            title={`${masteryHistory.length} Mastered Topics`}
                             onClick={() => setShowMasteryHistory(true)}
                             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                               showMasteryHistory
@@ -4329,6 +4144,7 @@ export default function App() {
                         )}
                         {/* Text Scale */}
                         <button
+                          title="Text Size (X)"
                           onClick={() => {
                             const scales: (1 | 1.25 | 1.5 | 2)[] = [1, 1.25, 1.5, 2];
                             const currentIndex = scales.indexOf(textScale);
@@ -4345,6 +4161,7 @@ export default function App() {
                         </button>
                         {/* Font Preset */}
                         <button
+                          title={`Reading Font: ${fontPreset.name}`}
                           onClick={() => setShowFontPicker(!showFontPicker)}
                           className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
                             showFontPicker
@@ -4356,22 +4173,16 @@ export default function App() {
                           <span>{fontPreset.emoji}</span>
                         </button>
                         {/* Dark Mode toggle - moved from header on mobile */}
-                        <button
-                          onClick={() => setIsDarkMode(!isDarkMode)}
-                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
-                            isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600'
-                          }`}
-                        >
-                          {isDarkMode ? <Sun size={14} /> : <Moon size={14} />}
-                          <span>{isDarkMode ? 'Light' : 'Dark'}</span>
-                        </button>
-                        {/* Settings - promoted to primary toolbar on mobile (8B) */}
-                        {/* Regenerating indicator */}
-                        {isRegenerating && (
-                          <span className={`flex items-center gap-1 text-xs px-2 py-0.5 rounded-full ${isDarkMode ? 'bg-blue-900/50 text-blue-300' : 'bg-blue-100 text-blue-700'}`}>
-                            <Loader2 size={12} className="animate-spin" />
-                            Regenerating...
-                          </span>
+                        {isMobile && (
+                          <button
+                            onClick={() => setIsDarkMode(!isDarkMode)}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all ${
+                              isDarkMode ? 'bg-neutral-700 text-neutral-300' : 'bg-neutral-200 text-neutral-600'
+                            }`}
+                          >
+                            {isDarkMode ? <Sun size={14} /> : <Moon size={14} />}
+                            <span>{isDarkMode ? 'Light' : 'Dark'}</span>
+                          </button>
                         )}
                       </div>
                     </div>
@@ -4558,7 +4369,7 @@ export default function App() {
                 {!isStudyGuideMode ? (<>
                 <div
                   ref={contentRef}
-                  className="p-6 md:p-8 relative select-text min-h-[400px] signal-font"
+                  className="p-6 md:p-8 relative select-text min-h-[240px] signal-font"
                   onDoubleClick={handleDoubleClick}
                   onMouseDown={handleSelectionStart}
                   onMouseUp={handleSelectionEnd}
@@ -5007,15 +4818,21 @@ export default function App() {
                 )}
               </div>
 
+              {!isStudyGuideMode && (factCheck || isFactChecking) && (
+                <FactCheckNote factCheck={factCheck} isDarkMode={isDarkMode} renderRichText={renderRichText} />
+              )}
+
               {/* Where the analogy stops being true */}
               {!isStudyGuideMode && (analogyBreak || isBreakLoading) && (
-                <AnalogyBreakCard
-                  key={analogyBreak?.reality || 'loading'} // a new lesson starts a fresh question
-                  analogyBreak={analogyBreak}
-                  domain={analogyDomain}
-                  domainEmoji={domainEmoji}
-                  isDarkMode={isDarkMode}
-                />
+                <div ref={analogyBreakRef}>
+                  <AnalogyBreakCard
+                    key={analogyBreak?.reality || 'loading'} // a new lesson starts a fresh question
+                    analogyBreak={analogyBreak}
+                    domain={analogyDomain}
+                    domainEmoji={domainEmoji}
+                    isDarkMode={isDarkMode}
+                  />
+                </div>
               )}
 
               {/* Insight Takeaway */}
@@ -5092,6 +4909,22 @@ export default function App() {
               {m.charAt(0).toUpperCase() + m.slice(1)}
             </button>
           ))}
+          <div className={`pt-2 border-t ${isDarkMode ? 'border-neutral-700' : 'border-neutral-200'}`}>
+            {[
+              { label: 'Study Mode', icon: <Coffee size={14} />, isShown: ambianceMode !== 'study', onClick: () => { setAmbianceMode('study'); setShowStudyControls(true); } },
+              { label: 'Keyboard Shortcuts', icon: <HelpCircle size={14} />, isShown: true, onClick: () => setShowShortcutsLegend(true) },
+              { label: 'Clear Text', icon: <Eraser size={14} />, isShown: hasStarted, onClick: () => setShowClearConfirmation(true) }
+            ].filter(item => item.isShown).map(({ label, icon, onClick }) => (
+              <button
+                key={label}
+                onClick={() => { setShowControls(false); onClick(); }}
+                className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-2 ${isDarkMode ? 'text-neutral-300 hover:bg-neutral-700' : 'text-neutral-600 hover:bg-neutral-100'}`}
+              >
+                {icon}
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -5213,43 +5046,17 @@ export default function App() {
 
       {/* Floating Action Buttons */}
       <div className={`fixed bottom-6 right-6 flex gap-2 z-[60] transition-transform duration-500 ${isImmersive ? 'translate-y-24 opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'}`}>
-        {/* Shortcuts Help Button */}
-        <button
-          onClick={() => setShowShortcutsLegend(true)}
-          className={`p-3 rounded-full shadow-lg border transition-colors ${isDarkMode ? 'bg-neutral-800 border-neutral-700 text-neutral-400 hover:text-blue-400' : 'bg-white border-neutral-200 text-neutral-500 hover:text-blue-500'}`}
-          title="Keyboard Shortcuts (?)"
-        >
-          <HelpCircle size={20} />
-        </button>
-        {/* Ambiance Mode Buttons */}
-        <button
-          onClick={() => {
-            if (ambianceMode === 'study') {
-              // Exit study mode
+        {/* While studying, this is the way out. Otherwise it's in the controls panel */}
+        {ambianceMode === 'study' && (
+          <button
+            onClick={() => {
               setAmbianceMode('none');
               setShowStudyControls(true); // Reset for next time
-            } else {
-              // Enter study mode and show controls
-              setAmbianceMode('study');
-              setShowStudyControls(true);
-            }
-          }}
-          className={`p-3 rounded-full shadow-lg border transition-colors ${
-            ambianceMode === 'study'
-              ? 'bg-amber-500 border-amber-600 text-white ring-2 ring-amber-400/50'
-              : (isDarkMode ? 'bg-neutral-800 border-neutral-700 text-neutral-400 hover:text-amber-400' : 'bg-white border-neutral-200 text-neutral-500 hover:text-amber-500')
-          }`}
-          title={ambianceMode === 'study' ? 'Exit Study Mode' : 'Study Mode (1)'}
-        >
-          <Coffee size={20} />
-        </button>
-        {hasStarted && (
-          <button
-            onClick={() => setShowClearConfirmation(true)}
-            className={`p-3 rounded-full shadow-lg border transition-colors ${isDarkMode ? 'bg-neutral-800 border-neutral-700 text-neutral-400 hover:text-red-400' : 'bg-white border-neutral-200 text-neutral-500 hover:text-red-500'}`}
-            title="Clear Text"
+            }}
+            className="p-3 rounded-full shadow-lg border transition-colors bg-amber-500 border-amber-600 text-white ring-2 ring-amber-400/50"
+            title="Exit Study Mode"
           >
-            <Eraser size={20} />
+            <Coffee size={20} />
           </button>
         )}
         {/* Symbol Glossary Button - only show when there's STEM content */}

@@ -53,7 +53,9 @@ export const STOP_WORDS = new Set([
   'all', 'any', 'both', 'each', 'few', 'more', 'most', 'other', 'some',
   'such', 'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than',
   'too', 'very', 's', 't', 'can', 'will', 'just', 'don', 'should', 'now',
-  'into', 'of', 'its', 'it', 'for'
+  'into', 'of', 'its', 'it', 'for',
+  'i', 'me', 'my', 'we', 'us', 'our', 'you', 'your', 'he', 'him', 'his', 'she', 'her',
+  'they', 'them', 'their', 'would', 'could', 'may', 'might', 'also', 'while'
 ]);
 
 // LaTeX regex pattern

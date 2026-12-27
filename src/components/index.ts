@@ -18,3 +18,4 @@ export * from './StreamingPreview';
 export * from './FontPicker';
 export * from './AnalogyBreakCard';
 export * from './LocalModelPicker';
+export { FactCheckNote } from './FactCheckNote';
