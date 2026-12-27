@@ -1209,8 +1209,8 @@ Return ONLY valid JSON.`;
   return safeJsonParse(text);
 };
 
-// The default free-tier model gets subtle facts wrong here and then approves its own
-// mistakes. This one is already on the proxy's allowed list (see api/chat.js).
+// For calls that need judgment. The default free-tier model gets subtle facts wrong
+// and then approves its own mistakes. This one is already on the proxy's allowed list (see api/chat.js).
 const CHECKING_MODEL = 'google/gemini-3.1-flash-lite';
 const BREAK_ATTEMPTS = 2;
 
@@ -1537,12 +1537,15 @@ Only if the input is NOT granular/specific, check the following:
    - "machien learning" → "Machine Learning" (misspelling)
    - "eigan values" → "Eigenvalues (linear algebra)" (misspelling)
 
-2. AMBIGUOUS TERMS: Could refer to multiple distinct, well-known things.
+2. AMBIGUOUS TERMS: The same words name two or more UNRELATED well-known things, so a lesson on one would be useless to someone who wanted the other.
    - "Python" → ["Python (programming language)", "Python (snake species)"]
    - "Apex" → ["Apex Legends (battle royale video game)", "Apex (general term for peak/summit)"]
    - "Hamilton" → ["Hamilton (Broadway musical by Lin-Manuel Miranda)", "Alexander Hamilton (founding father)"]
    - "GOT" → ["Game of Thrones (HBO fantasy TV series)", "Got (past tense of get)"]
    - "Mercury" → ["Mercury (planet)", "Mercury (element)", "Freddie Mercury (musician)"]
+   NOT ambiguous, so ACCEPT:
+   - One thing seen from several fields, uses, causes or angles: "Bayes' theorem" (statistics or machine learning, it is the same theorem), "Black holes", "The Cold War"
+   - A term that merely resembles other terms: "Natural selection" is not "Natural gas"
 
 3. COMPOUND TERMS WITH YEARS/NUMBERS: These are VERY often ambiguous — a year + topic can mean different things!
    - "NFL 2002" → ["2002 NFL Season (the actual football season)", "NFL 2K2 / Madden 2002 (video game)", "Super Bowl XXXVI (2002 Super Bowl)"]
@@ -1556,22 +1559,27 @@ ${broadInputRule}
 
 RULES:
 - MOST IMPORTANT: If the user was specific and granular, RESPECT their specificity — set isAmbiguous: false
+- When in doubt, ACCEPT. Being asked a needless question is worse than getting the most likely meaning
 - Set isAmbiguous: true ONLY if the input is ${contextType === 'domain' ? 'genuinely ambiguous or misspelled' : 'genuinely vague, ambiguous, misspelled, or too broad'}
 - Format each option as "[Specific Name] (brief clarifying description)"
 - Max 4 options, ordered by most likely interpretation first
 - "corrected" should be your best single guess if forced to pick one (for specific inputs, just clean up the formatting)
 - For typos with only one obvious correction, still set isAmbiguous: true so user confirms
 
-Return JSON: { "isValid": bool, "isAmbiguous": bool, "options": [string] (max 4), "corrected": string (best guess), "emoji": string (a SINGLE emoji that BEST represents this specific topic/domain - e.g., 🏈 for NFL, 🧬 for genetics, 🎸 for guitar, 🍳 for cooking, 🎮 for gaming, 💻 for programming, ⚽ for soccer, 🎬 for movies, 📐 for geometry. MUST be specific and relevant to the topic, NEVER use generic emojis like ⚡ or 🎯) }
+Return JSON, deciding the "kind" first: { "kind": "clear" | "typo" | "unrelated_meanings" | "too_broad", "isValid": bool, "isAmbiguous": bool (false when kind is "clear"), "options": [string] (max 4), "corrected": string (best guess), "emoji": string (a SINGLE emoji that BEST represents this specific topic/domain - e.g., 🏈 for NFL, 🧬 for genetics, 🎸 for guitar, 🍳 for cooking, 🎮 for gaming, 💻 for programming, ⚽ for soccer, 🎬 for movies, 📐 for geometry. MUST be specific and relevant to the topic, NEVER use generic emojis like ⚡ or 🎯) }
 
 Return ONLY valid JSON, no markdown, no explanation.`;
 
   try {
-    const responseText = await callApi(prompt, { jsonMode: true, startsSearch: true });
+    const responseText = await callApi(prompt, {
+      jsonMode: true,
+      startsSearch: true,
+      freeTierModel: CHECKING_MODEL // The default model calls nearly every topic ambiguous, whatever the prompt says
+    });
     const result = safeJsonParse(responseText);
     if (!result) return { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
     // Models sometimes list options for input they've just said is clear
-    return result.isAmbiguous ? result : { ...result, options: [] };
+    return result.isAmbiguous && result.kind !== 'clear' ? result : { ...result, isAmbiguous: false, options: [] };
   } catch {
     return { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
   }
