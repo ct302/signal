@@ -1,9 +1,9 @@
 import { STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims, statementsToCheck, applyFactCheck } from '../utils';
 import { stripMathSymbols } from '../utils/text';
 import { chatWithOllama } from './ollama';
-import { CORE_SCHEMA, ENRICHMENT_SCHEMA } from './lessonSchemas';
-import { AmbiguityResult, AnalogyBreak, QuizData, QuizDifficulty, ProviderConfig, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
+import { CORE_SCHEMA, ENRICHMENT_SCHEMA, BREAK_SCHEMA, verdictsSchema } from './lessonSchemas';
+import { AmbiguityResult, AnalogyBreak, FactCheck, QuizData, QuizDifficulty, ProviderConfig, ProximityResult, MasteryKeyword, EvaluationResult, MasteryStage, ConceptMapItem, ImportanceMapItem, MasteryStory, MasteryChatMessage, RoutingDecision, EnrichedContext, CachedDomainEnrichment, StudyGuideConcept, StudyGuideOutline, StudyGuideDetail, StudyGuideDepth } from '../types';
 
 // ============================================
 // CIRCUIT BREAKER PATTERN
@@ -1209,10 +1209,64 @@ Return ONLY valid JSON.`;
   return safeJsonParse(text);
 };
 
-// The default free-tier model gets subtle facts wrong here and then approves its own
-// mistakes. This one is already on the proxy's allowed list (see api/chat.js).
-const BREAK_MODEL = 'google/gemini-3.1-flash-lite';
+// For calls that need judgment. The default free-tier model gets subtle facts wrong
+// and then approves its own mistakes. This one is already on the proxy's allowed list (see api/chat.js).
+const CHECKING_MODEL = 'google/gemini-3.1-flash-lite';
 const BREAK_ATTEMPTS = 2;
+
+/**
+ * FACT CHECK: A second call judges every technical statement in the lesson and rewrites
+ * the wrong ones. Runs after the lesson is on screen. Never throws: if the check
+ * fails, the lesson comes back unchanged and marked as unchecked.
+ */
+export const checkLessonFacts = async <T extends { technical_explanation: string; segments?: any[] }>(
+  topic: string,
+  complexity: number,
+  lesson: T
+): Promise<{ lesson: T; factCheck: FactCheck }> => {
+  const unchecked = { lesson, factCheck: { status: 'unavailable' as const, corrections: [] } };
+  const statements = statementsToCheck(lesson);
+  if (statements.length === 0) return unchecked;
+
+  const reader = complexity === 5
+    ? 'a 5-year-old, so simple comparisons are fine and fixes must use very simple words, with no formulas'
+    : complexity === 100
+      ? 'an expert who expects precision'
+      : 'a curious adult who is new to this topic, so leaving out detail is fine';
+
+  const prompt = `You are a strict fact-checker and an expert in "${topic}". Another writer produced the numbered statements below for a lesson. Assume some contain mistakes. The reader is ${reader}.
+
+STATEMENTS:
+${statements.map((statement, i) => `${i + 1}. ${statement}`).join('\n')}
+
+Judge each statement using your own knowledge of ${topic}, not the other statements. First give the reason: if the statement names or describes a technical term, start with what that term really means, then say whether the statement's wording agrees. Look hard for:
+- a term given the wrong meaning, or two related terms mixed up (for example, a size called a direction, or a cause called an effect)
+- a wrong formula, or a symbol described as something it is not
+- a claim that is too broad, or cause and effect the wrong way round
+
+Then give the verdict:
+- "true": correct at this reader's level. A simplification that leaves out detail is still "true", and so is a statement with no factual claim.
+- "false": wrong
+- "misleading": would leave the reader believing something wrong
+
+For "false" and "misleading", also give a "fix": the whole statement rewritten to be correct, changing as few words as possible. Keep its length, reading level and any $...$ formulas. Do not change style, and do not add new facts.
+
+Return ONLY this JSON, with exactly ${statements.length} entries in the same order as the statements:
+{"verdicts": [{"reason": "what the term really means, and whether the statement agrees, under 35 words", "verdict": "true" | "false" | "misleading", "fix": "only when not true"}]}`;
+
+  try {
+    const reply = safeJsonParse(await callApi(prompt, {
+      jsonMode: true,
+      schema: verdictsSchema(statements.length, 'misleading'),
+      isEnrichment: true,
+      freeTierModel: CHECKING_MODEL
+    }));
+    return applyFactCheck(lesson, statements, reply?.verdicts) || unchecked;
+  } catch (e) {
+    console.warn('Fact check failed (lesson still visible):', e);
+    return unchecked;
+  }
+};
 
 /**
  * BREAK: Find where the lesson's analogy stops being true, and turn it into a
@@ -1274,13 +1328,13 @@ RULES:
 - The claims must look alike in length, tone and confidence. Avoid giveaway words in the trap such as "consciously", "intelligently", "chooses", "simply" or "magically".
 - Plain English only: no LaTeX, formulas, symbols, asterisks or other formatting. Write "5 dollars", not "$5".`;
 
-  const ask = async (text: string) =>
-    safeJsonParse(await callApi(text, { jsonMode: true, isEnrichment: true, freeTierModel: BREAK_MODEL }));
+  const ask = async (text: string, schema: object) =>
+    safeJsonParse(await callApi(text, { jsonMode: true, schema, isEnrichment: true, freeTierModel: CHECKING_MODEL }));
 
   try {
     let feedback = '';
     for (let attempt = 0; attempt < BREAK_ATTEMPTS; attempt++) {
-      const draft = parseAnalogyBreak(await ask(prompt + feedback));
+      const draft = parseAnalogyBreak(await ask(prompt + feedback, BREAK_SCHEMA));
       if (!draft) continue;
 
       // Telling a learner they're wrong when they're right is worse than showing
@@ -1297,7 +1351,7 @@ For each statement, first look for a counterexample or an exception, then give a
 When the verdict is "depends", also give a "fix": the same statement, with only the few words changed that make it true. Keep its point, its example, its reading level and its length. No formulas or symbols.
 
 Return ONLY this JSON, with one entry per statement in the same order:
-{"verdicts": [{"reason": "under 20 words", "verdict": "true" | "false" | "depends", "fix": "only for depends"}]}`);
+{"verdicts": [{"reason": "under 20 words", "verdict": "true" | "false" | "depends", "fix": "only for depends"}]}`, verdictsSchema(statements.length, 'depends'));
 
       const verified = keepVerifiedClaims(draft, check?.verdicts);
       if (verified) return verified;
@@ -1483,12 +1537,15 @@ Only if the input is NOT granular/specific, check the following:
    - "machien learning" → "Machine Learning" (misspelling)
    - "eigan values" → "Eigenvalues (linear algebra)" (misspelling)
 
-2. AMBIGUOUS TERMS: Could refer to multiple distinct, well-known things.
+2. AMBIGUOUS TERMS: The same words name two or more UNRELATED well-known things, so a lesson on one would be useless to someone who wanted the other.
    - "Python" → ["Python (programming language)", "Python (snake species)"]
    - "Apex" → ["Apex Legends (battle royale video game)", "Apex (general term for peak/summit)"]
    - "Hamilton" → ["Hamilton (Broadway musical by Lin-Manuel Miranda)", "Alexander Hamilton (founding father)"]
    - "GOT" → ["Game of Thrones (HBO fantasy TV series)", "Got (past tense of get)"]
    - "Mercury" → ["Mercury (planet)", "Mercury (element)", "Freddie Mercury (musician)"]
+   NOT ambiguous, so ACCEPT:
+   - One thing seen from several fields, uses, causes or angles: "Bayes' theorem" (statistics or machine learning, it is the same theorem), "Black holes", "The Cold War"
+   - A term that merely resembles other terms: "Natural selection" is not "Natural gas"
 
 3. COMPOUND TERMS WITH YEARS/NUMBERS: These are VERY often ambiguous — a year + topic can mean different things!
    - "NFL 2002" → ["2002 NFL Season (the actual football season)", "NFL 2K2 / Madden 2002 (video game)", "Super Bowl XXXVI (2002 Super Bowl)"]
@@ -1502,22 +1559,27 @@ ${broadInputRule}
 
 RULES:
 - MOST IMPORTANT: If the user was specific and granular, RESPECT their specificity — set isAmbiguous: false
+- When in doubt, ACCEPT. Being asked a needless question is worse than getting the most likely meaning
 - Set isAmbiguous: true ONLY if the input is ${contextType === 'domain' ? 'genuinely ambiguous or misspelled' : 'genuinely vague, ambiguous, misspelled, or too broad'}
 - Format each option as "[Specific Name] (brief clarifying description)"
 - Max 4 options, ordered by most likely interpretation first
 - "corrected" should be your best single guess if forced to pick one (for specific inputs, just clean up the formatting)
 - For typos with only one obvious correction, still set isAmbiguous: true so user confirms
 
-Return JSON: { "isValid": bool, "isAmbiguous": bool, "options": [string] (max 4), "corrected": string (best guess), "emoji": string (a SINGLE emoji that BEST represents this specific topic/domain - e.g., 🏈 for NFL, 🧬 for genetics, 🎸 for guitar, 🍳 for cooking, 🎮 for gaming, 💻 for programming, ⚽ for soccer, 🎬 for movies, 📐 for geometry. MUST be specific and relevant to the topic, NEVER use generic emojis like ⚡ or 🎯) }
+Return JSON, deciding the "kind" first: { "kind": "clear" | "typo" | "unrelated_meanings" | "too_broad", "isValid": bool, "isAmbiguous": bool (false when kind is "clear"), "options": [string] (max 4), "corrected": string (best guess), "emoji": string (a SINGLE emoji that BEST represents this specific topic/domain - e.g., 🏈 for NFL, 🧬 for genetics, 🎸 for guitar, 🍳 for cooking, 🎮 for gaming, 💻 for programming, ⚽ for soccer, 🎬 for movies, 📐 for geometry. MUST be specific and relevant to the topic, NEVER use generic emojis like ⚡ or 🎯) }
 
 Return ONLY valid JSON, no markdown, no explanation.`;
 
   try {
-    const responseText = await callApi(prompt, { jsonMode: true, startsSearch: true });
+    const responseText = await callApi(prompt, {
+      jsonMode: true,
+      startsSearch: true,
+      freeTierModel: CHECKING_MODEL // The default model calls nearly every topic ambiguous, whatever the prompt says
+    });
     const result = safeJsonParse(responseText);
     if (!result) return { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
     // Models sometimes list options for input they've just said is clear
-    return result.isAmbiguous ? result : { ...result, options: [] };
+    return result.isAmbiguous && result.kind !== 'clear' ? result : { ...result, isAmbiguous: false, options: [] };
   } catch {
     return { isValid: true, isAmbiguous: false, corrected: text, emoji: "🧠" };
   }

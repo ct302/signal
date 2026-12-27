@@ -107,6 +107,17 @@ export interface AnalogyBreak {
   claims: AnalogyClaim[];
 }
 
+export interface FactCorrection {
+  before: string;
+  after: string;  // Empty when the checker doubted the statement but gave no usable rewrite
+  why: string;
+}
+
+export interface FactCheck {
+  status: 'checked' | 'unavailable';
+  corrections: FactCorrection[];
+}
+
 export interface MnemonicData {
   phrase: string;           // The memorable phrase/acronym (e.g., "EEDDR")
   breakdown: string[];      // What each letter means (matching bullets order)

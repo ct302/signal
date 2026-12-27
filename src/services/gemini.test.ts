@@ -18,9 +18,12 @@ test('the tutor is given the lesson the user is looking at', async () => {
   expect(prompt).toContain('Bill Walsh broke down film.');
 });
 
-test('clear input never asks "did you mean", even if the model lists options', async () => {
+test.each([
+  [{ isAmbiguous: false }],
+  [{ isAmbiguous: true, kind: 'clear' }]
+])('clear input never asks "did you mean", even if the model lists options (%#)', async verdict => {
   localStorage.setItem('signalProviderConfig', JSON.stringify({ provider: 'cloud', apiKey: 'test', model: 'test-model' }));
-  const content = JSON.stringify({ isValid: true, isAmbiguous: false, options: ['Cooking'], corrected: 'Cooking', emoji: '*' });
+  const content = JSON.stringify({ isValid: true, ...verdict, options: ['Cooking'], corrected: 'Cooking', emoji: '*' });
   (global as any).fetch = async () => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) });
-  expect((await checkAmbiguity('Cooking', 'domain')).options).toEqual([]);
+  expect(await checkAmbiguity('Cooking', 'domain')).toMatchObject({ isAmbiguous: false, options: [] });
 });
