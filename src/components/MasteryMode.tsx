@@ -47,6 +47,7 @@ import {
   regenerateContextualDefinitions
 } from '../services';
 import { useMobile } from '../hooks/useMobile';
+import { isFillerWord, isWordInTerm } from '../utils';
 
 // ============================================
 // LOGIC VALIDATOR TYPES & SERVICE STUB
@@ -324,10 +325,10 @@ const StoryCard: React.FC<{
   const [textScale, setTextScale] = useState<1 | 1.25 | 1.5 | 2>(1);
   const [isColorMode, setIsColorMode] = useState(false);
 
-  // Calculate word importance based on keywords and position
-  const calculateWordImportance = (word: string, wordIndex: number, totalWords: number): number => {
+  // Calculate word importance based on keywords and length
+  const calculateWordImportance = (word: string): number => {
     const cleanWord = word.toLowerCase().replace(/[.,!?;:'"()[\]{}]/g, '').trim();
-    if (!cleanWord || cleanWord.length < 2) return 0;
+    if (cleanWord.length < 2 || isFillerWord(cleanWord)) return 0;
 
     const relevantKeywords = stage === 1 ? keywords : stage === 2 ? keywords.slice(0, 6) : keywords;
 
@@ -340,24 +341,17 @@ const StoryCard: React.FC<{
         return keyword.importance;
       }
 
-      // Partial match for longer keywords
-      if (techLower.includes(cleanWord) || cleanWord.includes(techLower)) {
-        return keyword.importance * 0.8;
-      }
-      if (analogyLower.includes(cleanWord) || cleanWord.includes(analogyLower)) {
+      // One word of a longer keyword
+      if (isWordInTerm(cleanWord, techLower) || isWordInTerm(cleanWord, analogyLower)) {
         return keyword.importance * 0.8;
       }
     }
-
-    // Position-based importance (words at beginning/end are often more important)
-    const positionRatio = wordIndex / totalWords;
-    const positionBonus = positionRatio < 0.15 || positionRatio > 0.85 ? 0.1 : 0;
 
     // Longer words tend to be more significant
     const lengthBonus = cleanWord.length > 6 ? 0.15 : cleanWord.length > 4 ? 0.05 : 0;
 
     // Base importance for regular words
-    return 0.2 + positionBonus + lengthBonus;
+    return 0.2 + lengthBonus;
   };
 
   // Get styles for a word based on attention mode and importance
@@ -373,8 +367,7 @@ const StoryCard: React.FC<{
     if (attentionMode === 'opacity') {
       return {
         ...baseStyles,
-        opacity: isImportant ? 1 : 0.25,
-        filter: isImportant ? 'none' : 'blur(0.3px)',
+        opacity: isImportant ? 1 : 0.75,
         fontWeight: isImportant ? (isKeyword ? 700 : 600) : 400,
       };
     }
@@ -475,7 +468,6 @@ const StoryCard: React.FC<{
     // Match patterns like "(technical term)" or "(linear transformation)"
     const parts = content.split(/(\([^)]+\))/g);
     let overallWordIndex = 0;
-    const wordCount = content.split(/\s+/).filter(Boolean).length;
 
     return parts.map((part, partIndex) => {
       // Check if this is a parenthetical expression with a technical term
@@ -528,7 +520,7 @@ const StoryCard: React.FC<{
 
         const cleanToken = token.toLowerCase().replace(/[.,!?;:'"()[\]{}]/g, '').trim();
         const matchedKeyword = keywordLookup.get(cleanToken);
-        const importance = calculateWordImportance(token, overallWordIndex, wordCount);
+        const importance = calculateWordImportance(token);
         const styles = getWordStyles(importance, !!matchedKeyword);
         const heatmapClass = getHeatmapClass(importance);
         const colorModeClass = getColorModeClass(importance, overallWordIndex);
