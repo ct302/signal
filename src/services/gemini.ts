@@ -1,5 +1,5 @@
 import { STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims, statementsToCheck, applyFactCheck } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims, statementsToCheck, applyFactCheck, extractStory } from '../utils';
 import { stripMathSymbols } from '../utils/text';
 import { chatWithOllama } from './ollama';
 import { CORE_SCHEMA, ENRICHMENT_SCHEMA, BREAK_SCHEMA, verdictsSchema } from './lessonSchemas';
@@ -2737,7 +2737,7 @@ ${isFictionalDomain
     : `- NO fictional scenarios — this must reference real ${domain} moments that actually happened`}
 - Write as if creating a documentary about ${domain} that happens to explain the technical concept
 
-Return ONLY the story text (no JSON, no explanations, just the story).`;
+Put the finished story between <story> and </story>. Inside the tags write only the story itself: no title, no markdown, no notes about your sources or searches.`;
 
   try {
     // Build search prompt to guide how web results are used
@@ -2790,10 +2790,7 @@ Do NOT write generic scenarios - use the SPECIFIC historical content from search
       });
 
       // Clean up the response
-      cleanContent = storyContent
-        .trim()
-        .replace(/^["']|["']$/g, '') // Remove surrounding quotes if any
-        .replace(/^Story:\s*/i, ''); // Remove "Story:" prefix if any
+      cleanContent = extractStory(storyContent);
 
       // Detect AI refusal patterns (AI followed strict grounding instructions too literally)
       const refusalPatterns = [
@@ -2866,7 +2863,7 @@ Do NOT write generic scenarios - use the SPECIFIC historical content from search
     // Stage 2-3: Build on previous story if available
     if (stage > 1 && previousStory && previousStory.trim().length > 100) {
       console.log(`[generateMasteryStory] Stage ${stage} fallback: expanding on previous story`);
-      const keywordList = visibleKeywords.map(k => `**${k.analogyTerm}** (${k.term})`).join(', ');
+      const keywordList = visibleKeywords.map(k => `${k.analogyTerm} (${k.term})`).join(', ');
       const expansionNote = stage === 2
         ? `\n\nNow, let's introduce the key players: ${keywordList}. These concepts map directly to what we just explored.`
         : `\n\nLet's go deeper into the technical connections: ${keywordList}. Each of these concepts has precise meaning that mirrors the ${domain} dynamics we've been following.`;

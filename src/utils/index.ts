@@ -6,3 +6,4 @@ export * from './stream';
 export * from './analogyBreak';
 export * from './factCheck';
 export * from './highlight';
+export * from './story';
