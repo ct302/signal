@@ -288,9 +288,20 @@ interface ApiCallOptions {
   onText?: (textSoFar: string) => void; // Stream the reply, reporting the text as it grows 
   signal?: AbortSignal; // Cancels the request
   freeTierModel?: string; // Preferred model on the free tier. Users with their own key always get the model they chose
+  needsJudgment?: boolean; // Allow a little reasoning. For short calls that go wrong without any
   startsSearch?: boolean; // A new search is beginning, so a local model drops work left over from the last one
   isPrimary?: boolean; // Marks the call that starts a user-initiated search — only these count toward the free tier limit
 }
+
+// Models that turned down a request with reasoning off or low
+const modelsThatSetTheirOwnReasoning = new Set<string>();
+
+// Reasoning makes a lesson several times slower, and Signal's checks do as well without it.
+// Only OpenRouter takes this setting, and the free-tier proxy builds its own requests
+const canLimitReasoning = (config: ProviderConfig): boolean =>
+  !shouldUseProxy() &&
+  (config.baseUrl || 'https://openrouter.ai/api/v1').includes('openrouter.ai') &&
+  !modelsThatSetTheirOwnReasoning.has(config.model);
 
 // Build request body based on provider
 const buildRequestBody = (prompt: string, config: ProviderConfig, options: ApiCallOptions = {}): object => {
@@ -301,7 +312,8 @@ const buildRequestBody = (prompt: string, config: ProviderConfig, options: ApiCa
     model: config.model,
     messages: [{ role: 'user', content: prompt }],
     ...(jsonMode && { response_format: { type: 'json_object' } }),
-    ...(options.onText && { stream: true })
+    ...(options.onText && { stream: true }),
+    ...(canLimitReasoning(config) && { reasoning: options.needsJudgment ? { effort: 'low' } : { enabled: false } })
   };
 
   // Add web search plugin when enabled (OpenRouter's built-in web search)
@@ -383,17 +395,17 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
   if (options.isPrimary && shouldUseProxy()) {
     headers['X-Signal-Primary'] = 'true';
   }
-  const body = buildRequestBody(prompt, config, options);
+  const limitedReasoning = canLimitReasoning(config);
 
   try {
     // fetchWithRetry now throws ApiError for non-2xx responses
     // and handles retries with exponential backoff + jitter
-    const response = await fetchWithRetry(
+    const send = () => fetchWithRetry(
       url,
       {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: JSON.stringify(buildRequestBody(prompt, config, options)),
         signal: options.signal
       },
       {
@@ -406,6 +418,12 @@ const callApi = async (prompt: string, options: ApiCallOptions = {}): Promise<st
           : undefined
       }
     );
+
+    const response = await send().catch(error => {
+      if (!limitedReasoning || !(error instanceof ApiError) || error.status !== 400) throw error;
+      modelsThatSetTheirOwnReasoning.add(config.model);
+      return send();
+    });
 
     // Update free tier state from response headers (when using proxy)
     if (shouldUseProxy()) {
@@ -1574,6 +1592,7 @@ Return ONLY valid JSON, no markdown, no explanation.`;
     const responseText = await callApi(prompt, {
       jsonMode: true,
       startsSearch: true,
+      needsJudgment: true, // Without reasoning, Claude Haiku calls "NFL" ambiguous every time
       freeTierModel: CHECKING_MODEL // The default model calls nearly every topic ambiguous, whatever the prompt says
     });
     const result = safeJsonParse(responseText);
