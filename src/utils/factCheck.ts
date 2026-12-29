@@ -47,6 +47,26 @@ const usableFix = (fix: unknown, original: string): string => {
 };
 
 /**
+ * Lines a story's verdicts up with its sentences by number, because a checker sometimes skips
+ * one or judges two together. Returns undefined unless every sentence was judged.
+ * Rewrites that would damage the story are cleared, though the doubt is still reported: ones that
+ * lose a "(technical term)" the learner needs, or that spill into the sentences around them.
+ */
+export const matchStoryVerdicts = (statements: string[], verdicts: any): any[] | undefined => {
+  if (!Array.isArray(verdicts)) return undefined;
+  const matched = statements.map((statement, i) => {
+    const verdict = verdicts.find(v => Number(v?.sentence) === i + 1);
+    if (typeof verdict?.fix !== 'string') return verdict;
+    const terms = statement.match(/\([^)]+\)/g) || [];
+    const isSafe =
+      terms.every(term => verdict.fix.includes(term)) &&
+      splitSentences(verdict.fix).length <= splitSentences(statement).length;
+    return isSafe ? verdict : { ...verdict, fix: '' };
+  });
+  return matched.every(Boolean) ? matched : undefined;
+};
+
+/**
  * Puts the checker's corrections into the lesson. Returns null if the checker didn't
  * judge every statement, because then the lesson can't honestly be called checked.
  */

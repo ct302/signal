@@ -291,7 +291,7 @@ test('a corrected statement replaces the wrong one everywhere, and the change is
 test('a check that fails is admitted, and the lesson carries on', async () => {
   mocked.checkLessonFacts.mockImplementation(async (_topic, _level, lesson) => ({ lesson, factCheck: { status: 'unavailable', corrections: [] } }));
   await search('Alpha');
-  expect(screen.getByText(/fact check didn't finish/)).toBeInTheDocument();
+  expect(screen.getByText(/couldn't be fact-checked/)).toBeInTheDocument();
   expect(document.body.textContent).toContain('Alpha technical');
 });
 

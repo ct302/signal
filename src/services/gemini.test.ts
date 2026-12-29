@@ -1,4 +1,4 @@
-import { askTutor, checkAmbiguity } from './gemini';
+import { askTutor, checkAmbiguity, checkStoryFacts } from './gemini';
 
 test('the tutor is given the lesson the user is looking at', async () => {
   localStorage.setItem('signalProviderConfig', JSON.stringify({ provider: 'cloud', apiKey: 'test', model: 'test-model' }));
@@ -70,5 +70,32 @@ describe('reasoning', () => {
     expect(await askTutor('SVD', 'NFL', 'Why?', '', lesson)).toBe('Sure.');
     expect(await askTutor('SVD', 'NFL', 'Why?', '', lesson)).toBe('Sure.');
     expect(requests.map(r => Boolean(r.reasoning))).toEqual([true, false, false]);
+  });
+});
+
+describe('story fact check', () => {
+  const story = { stage: 1 as const, content: 'The Giants lead 35-1.\n\nThe 49ers win.', highlightedTerms: [], generatedAt: new Date() };
+  const replyWith = (verdicts: object[]) => {
+    localStorage.setItem('signalProviderConfig', JSON.stringify({ provider: 'cloud', apiKey: 'test', model: 'test-model' }));
+    const requests: any[] = [];
+    (global as any).fetch = async (_url: string, options: any) => {
+      requests.push(JSON.parse(options.body));
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ verdicts }) } }] }) };
+    };
+    return requests;
+  };
+
+  test('always searches the web, and corrects the wrong sentence only', async () => {
+    const requests = replyWith([{ sentence: 1, verdict: 'false', fix: 'The Giants lead 38-14.', reason: 'Impossible score' }, { sentence: 2, verdict: 'true', reason: '' }]);
+    const checked = await checkStoryFacts('NFL', story);
+    expect(requests[0].plugins).toEqual([{ id: 'web', max_results: 5, engine: 'exa' }]);
+    expect(checked.content).toBe('The Giants lead 38-14.\n\nThe 49ers win.');
+    expect(checked.factCheck).toMatchObject({ status: 'checked', corrections: [{ before: 'The Giants lead 35-1.' }] });
+  });
+
+  test('a story that is still not fully judged after a second try is shown unchanged and marked as unchecked', async () => {
+    const requests = replyWith([{ sentence: 1, verdict: 'true', reason: '' }]);
+    expect(await checkStoryFacts('NFL', story)).toEqual({ ...story, factCheck: { status: 'unavailable', corrections: [] } });
+    expect(requests).toHaveLength(2);
   });
 });
