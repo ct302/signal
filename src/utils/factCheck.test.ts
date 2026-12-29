@@ -1,4 +1,4 @@
-import { applyFactCheck, splitSentences, statementsToCheck } from './factCheck';
+import { applyFactCheck, matchStoryVerdicts, splitSentences, statementsToCheck } from './factCheck';
 import { isFillerWord, isWordInTerm } from './highlight';
 
 const wrong = 'Directions are called singular values.';
@@ -52,4 +52,23 @@ test('highlighting compares whole words', () => {
   expect(isFillerWord('their')).toBe(true);
   expect(isFillerWord('—')).toBe(true);
   expect(isFillerWord('svd')).toBe(false);
+});
+
+describe('story verdicts', () => {
+  const sentence = 'Barber (vector) scores for San Francisco.';
+
+  test('a fix may not lose a technical term or spill into the next sentence', () => {
+    const fixed = (fix: string) => matchStoryVerdicts([sentence], [{ sentence: 1, verdict: 'false', fix }])![0].fix;
+    expect(fixed('Barber (vector) scores for New York.')).toBe('Barber (vector) scores for New York.');
+    expect(fixed('Barber scores for New York.')).toBe('');
+    expect(fixed('Garcia throws. Barber (vector) scores for New York.')).toBe('');
+  });
+
+  test('are matched by number, and rejected if any sentence was skipped', () => {
+    const first = { sentence: 1, verdict: 'true' };
+    const second = { sentence: 2, verdict: 'false' };
+    expect(matchStoryVerdicts([sentence, 'He wins.'], [second, first])).toEqual([first, second]);
+    expect(matchStoryVerdicts([sentence, 'He wins.'], [first])).toBeUndefined();
+    expect(matchStoryVerdicts([sentence], undefined)).toBeUndefined();
+  });
 });

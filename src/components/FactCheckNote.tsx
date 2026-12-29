@@ -26,7 +26,7 @@ export const FactCheckNote: React.FC<FactCheckNoteProps> = ({ factCheck, isDarkM
     return (
       <div className={`${line} px-1`} role="status">
         <CircleAlert className={`shrink-0 ${isDarkMode ? 'text-amber-400' : 'text-amber-600'}`} size={14} />
-        <span>The fact check didn't finish, so double-check anything important.</span>
+        <span>This couldn't be fact-checked, so double-check anything important.</span>
       </div>
     );
   }

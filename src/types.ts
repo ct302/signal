@@ -330,6 +330,7 @@ export interface MasteryStory {
   content: string;                    // The narrative story text
   highlightedTerms: string[];         // Technical terms embedded in this version
   generatedAt: Date;
+  factCheck?: FactCheck;              // Missing on stories saved before stories were checked
 }
 
 /**

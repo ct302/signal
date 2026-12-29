@@ -42,12 +42,14 @@ import {
   evaluateMasteryResponse,
   detectKeywordsInText,
   generateMasteryStory,
+  checkStoryFacts,
   generateMasteryChatResponse,
   generateMasterySummary,
   regenerateContextualDefinitions
 } from '../services';
 import { useMobile } from '../hooks/useMobile';
 import { isFillerWord, isWordInTerm } from '../utils';
+import { FactCheckNote } from './FactCheckNote';
 
 // ============================================
 // LOGIC VALIDATOR TYPES & SERVICE STUB
@@ -565,6 +567,12 @@ const StoryCard: React.FC<{
     });
   };
 
+  const factCheckNote = story?.factCheck && (
+    <div className="mt-4">
+      <FactCheckNote factCheck={story.factCheck} isDarkMode={isDarkMode} renderRichText={text => text} />
+    </div>
+  );
+
   if (isLoading) {
     // Phase-specific loading messages
     const getLoadingMessage = () => {
@@ -572,7 +580,7 @@ const StoryCard: React.FC<{
         case 'generating':
           return `Crafting your ${domain} story...`;
         case 'validating':
-          return 'Checking for domain accuracy...';
+          return 'Checking the facts in your story...';
         case 'retrying':
           return `Refining story (attempt ${validationAttempts}/3)...`;
         default:
@@ -583,7 +591,7 @@ const StoryCard: React.FC<{
     const getLoadingSubtext = () => {
       switch (generationPhase) {
         case 'validating':
-          return 'Ensuring logical consistency';
+          return 'Looking up what really happened';
         case 'retrying':
           return 'Previous version had issues, generating fresh content';
         default:
@@ -740,6 +748,7 @@ const StoryCard: React.FC<{
               }}
             >
               {renderStoryWithImportance()}
+              {factCheckNote}
             </div>
           ) : (
             <div className={`text-center py-16 ${isDarkMode ? 'text-neutral-500' : 'text-neutral-400'}`}>
@@ -916,6 +925,7 @@ const StoryCard: React.FC<{
       >
         {renderStoryWithImportance()}
       </div>
+      {factCheckNote}
 
       {/* Keyword Hover Modal */}
       {hoveredKeyword && (
@@ -2036,6 +2046,10 @@ export const MasteryMode: React.FC<MasteryModeProps> = ({
           }
         }
 
+        // Checked before it is shown: the definitions and later stages build on this story
+        setGenerationPhase('validating');
+        story = await checkStoryFacts(domain, story);
+
         setCurrentStory(story);
         setStoryHistory(prev => ({ ...prev, [1]: story }));
         setGenerationPhase('idle');
@@ -2143,8 +2157,9 @@ export const MasteryMode: React.FC<MasteryModeProps> = ({
   // Generate story for a stage (now with validation)
   const generateStoryForStage = async (stage: MasteryStage, keywords: MasteryKeyword[], previousStoryContent?: string) => {
     try {
-      const story = await generateValidatedStory(stage, keywords, previousStoryContent);
-      if (story) {
+      const draft = await generateValidatedStory(stage, keywords, previousStoryContent);
+      if (draft) {
+        const story = await checkStoryFacts(domain, draft);
         setCurrentStory(story);
         setStoryHistory(prev => ({ ...prev, [stage]: story }));
       }

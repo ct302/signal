@@ -1,5 +1,5 @@
 import { STORAGE_KEYS, DOMAIN_CATEGORIES, OPENROUTER_FALLBACK_MODELS, RATE_LIMIT_CONFIG } from '../constants';
-import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims, statementsToCheck, applyFactCheck, extractStory } from '../utils';
+import { fetchWithRetry, safeJsonParse, ApiError, findDomainCategory, isSameSubject, topicMatchesCategory, readChatStream, parseAnalogyBreak, statementsToVerify, keepVerifiedClaims, statementsToCheck, applyFactCheck, matchStoryVerdicts, extractStory } from '../utils';
 import { stripMathSymbols } from '../utils/text';
 import { chatWithOllama } from './ollama';
 import { CORE_SCHEMA, ENRICHMENT_SCHEMA, BREAK_SCHEMA, verdictsSchema } from './lessonSchemas';
@@ -284,6 +284,7 @@ interface ApiCallOptions {
   webSearch?: boolean; // Enable OpenRouter web search plugin
   searchPrompt?: string; // Custom prompt for how to integrate web search results
   maxResults?: number; // Number of web search results (default 3, max 10 for Mastery Mode)
+  alwaysSearch?: boolean; // Search before the model starts. Otherwise some models decide for themselves, and may not bother
   isEnrichment?: boolean; // Enrichment calls don't count against free tier daily limit
   onText?: (textSoFar: string) => void; // Stream the reply, reporting the text as it grows 
   signal?: AbortSignal; // Cancels the request
@@ -322,6 +323,9 @@ const buildRequestBody = (prompt: string, config: ProviderConfig, options: ApiCa
     const webPlugin: Record<string, any> = { id: 'web', max_results: maxResults };
     if (searchPrompt) {
       webPlugin.search_prompt = searchPrompt;
+    }
+    if (options.alwaysSearch) {
+      webPlugin.engine = 'exa';
     }
     body.plugins = [webPlugin];
     console.log(`[Cloud API] Web search enabled with max_results: ${maxResults}` + (searchPrompt ? ', custom search_prompt' : ''));
@@ -1231,6 +1235,7 @@ Return ONLY valid JSON.`;
 // and then approves its own mistakes. This one is already on the proxy's allowed list (see api/chat.js).
 const CHECKING_MODEL = 'google/gemini-3.1-flash-lite';
 const BREAK_ATTEMPTS = 2;
+const STORY_CHECK_ATTEMPTS = 2;
 
 /**
  * FACT CHECK: A second call judges every technical statement in the lesson and rewrites
@@ -2885,6 +2890,57 @@ Do NOT write generic scenarios - use the SPECIFIC historical content from search
       generatedAt: new Date()
     };
   }
+};
+
+/**
+ * STORY FACT CHECK: Looks up the real events in a Mastery story and corrects what is wrong.
+ * Never throws: if the check fails, the story comes back unchanged and marked as unchecked.
+ */
+export const checkStoryFacts = async (domain: string, story: MasteryStory): Promise<MasteryStory> => {
+  const unchecked: MasteryStory = { ...story, factCheck: { status: 'unavailable', corrections: [] } };
+  const draft = { technical_explanation: story.content };
+  const statements = statementsToCheck(draft);
+  // Local models can't search the web, and scores or dates "corrected" from memory could be made worse
+  if (statements.length === 0 || getLocalModel()) return unchecked;
+  if (story.content.startsWith('[GENERATION_FAILED]')) return story;
+
+  const prompt = `Fact-check this story about ${domain}. Its numbered sentences are:
+${statements.map((statement, i) => `${i + 1}. ${statement}`).join('\n')}
+
+You are a strict fact-checker. Another writer produced this story, and it is meant to describe real events (or, if ${domain} is fiction, what really happens in the source). Assume it contains mistakes. Check every name, date, place, score, statistic and result. Trust the web search results first. Where they are silent, use your own knowledge. Look hard for:
+- numbers that are impossible or contradict each other, such as a score that can't occur in that sport
+- a person on the wrong team, or in a job they didn't hold at that date (check every coach and player)
+- a real event with the wrong opponent, year or result
+
+Give each sentence a verdict:
+- "false": it contradicts the search results or something you know for certain. Say what the right fact is.
+- "misleading": it gives an exact name, number, date or result that you have good reason to think was made up
+- "true": everything else, including sentences with no exact fact in them
+
+A detail that the search results simply don't mention is "true", unless you know it is wrong. So is one that is right by one way of counting, such as a touchdown measured from the throw instead of the catch, or that sources describe slightly differently. The story uses ${domain} moments to teach another subject, so ordinary actions, thoughts, tactics, atmosphere, comparisons and the terms in parentheses are never mistakes.
+
+For "false" and "misleading", also give a "fix": that one sentence, rewritten with as few words changed as possible. For "false", put in the right fact. For "misleading", take the doubtful detail out and put nothing in its place. Keep the tense, the tone and every term in parentheses. Do not add links or citations.
+
+Return ONLY this JSON, with exactly ${statements.length} entries, one for each numbered sentence. Never skip or combine sentences:
+{"verdicts": [{"sentence": 1, "reason": "the correct fact, under 30 words", "verdict": "true" | "false" | "misleading", "fix": "only when not true"}]}`;
+
+  try {
+    for (let attempt = 1; attempt <= STORY_CHECK_ATTEMPTS; attempt++) {
+      const reply = safeJsonParse(await callApi(prompt, {
+        jsonMode: true,
+        isEnrichment: true,
+        freeTierModel: CHECKING_MODEL,
+        webSearch: true,
+        alwaysSearch: true, // From memory, a model "corrects" right scores and dates into wrong ones
+        maxResults: 5
+      }));
+      const result = applyFactCheck(draft, statements, matchStoryVerdicts(statements, reply?.verdicts));
+      if (result) return { ...story, content: result.lesson.technical_explanation, factCheck: result.factCheck };
+    }
+  } catch (e) {
+    console.warn('Story fact check failed (story still visible):', e);
+  }
+  return unchecked;
 };
 
 /**
